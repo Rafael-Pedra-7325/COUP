@@ -12,7 +12,7 @@
   let selectedAvatar = localStorage.getItem("coup_avatar") || "🕶️";
   let myToken = localStorage.getItem("coup_token") || null;
   let savedRoom = localStorage.getItem("coup_room") || null;
-  let pendingUrlSala = new URLSearchParams(window.location.search).get("sala");
+  let pendingUrlSala = (new URLSearchParams(window.location.search).get("sala") || "").trim().toUpperCase() || null;
   let reconnectPending = false;
   let soundEnabled = localStorage.getItem("coup_sound") !== "off";
 
@@ -21,6 +21,7 @@
   let selectedKeepRoles = [];
 
   const $ = (id) => document.getElementById(id);
+  if (pendingUrlSala) $("input-room-code").value = pendingUrlSala;
 
   let audioCtx = null;
   function playSound(type) {
@@ -61,11 +62,11 @@
 
   function escapeHtml(str) {
     return String(str || "")
-      .replace(/&/g, "&")
-      .replace(/</g, "<")
-      .replace(/>/g, ">")
-      .replace(/"/g, """)
-      .replace(/'/g, "'");
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function getInviteUrl() {
@@ -95,17 +96,17 @@
 
   function tryAutoReconnect() {
     if (reconnectPending) return;
-    const roomToRejoin = state?.room_code || (!pendingUrlSala ? savedRoom : null);
-    if (roomToRejoin && myToken) {
-      reconnectPending = true;
-      socket.emit("join_room_request", {
-        room_code: roomToRejoin,
-        name: localStorage.getItem("coup_name") || $("input-name").value.trim() || "Agente",
-        avatar: selectedAvatar,
-        token: myToken,
-        auto_reconnect: true,
-      });
-    }
+    const fromInvite = Boolean(pendingUrlSala);
+    const roomToRejoin = pendingUrlSala || state?.room_code || savedRoom;
+    if (!roomToRejoin || (!fromInvite && !myToken)) return;
+    reconnectPending = true;
+    socket.emit("join_room_request", {
+      room_code: roomToRejoin,
+      name: localStorage.getItem("coup_name") || $("input-name").value.trim() || "Agente",
+      avatar: selectedAvatar,
+      token: fromInvite ? null : myToken,
+      auto_reconnect: !fromInvite,
+    });
   }
 
   async function loadMeta() {
@@ -408,7 +409,7 @@
 
         const mode = state.config.mode;
         if (mode === "inquisition" || mode === "total_chaos") {
-          actions.push({ label: "⚖️ Inquisidor: Inquirir/Trocar", type: "inquire", cls: "btn-outline", needsTarget: false });
+          actions.push({ label: "⚖️ Inquisidor: Inspecionar carta", type: "inquire", cls: "btn-outline", needsTarget: true });
         } else {
           actions.push({ label: "🎭 Embaixador: Trocar Cartas", type: "exchange", cls: "btn-outline", needsTarget: false });
         }
@@ -436,8 +437,9 @@
         btn.onclick = () => {
           if (a.needsTarget) {
             let guessed = null;
-            if (a.type === "coup" && state.uses_targeted_coup()) {
-              guessed = prompt("Golpe Cirúrgico! Digite o personagem em inglês (duke, assassin, captain, ambassador, contessa) ou deixe vazio:") || null;
+            if (a.type === "coup" && state.uses_targeted_coup) {
+              const roleChoices = Object.keys(metaData?.roles || {}).join(", ");
+              guessed = prompt(`Golpe Cirúrgico! Digite o ID de um personagem (${roleChoices}) ou deixe vazio:`) || null;
             }
             pendingActionChoice = { action_type: a.type, guessed_role: guessed };
             renderActionPanel();
@@ -528,6 +530,31 @@
         box.appendChild(passBtn);
       } else {
         box.innerHTML = `<p class="hint-text">Aguardando decisão sobre o bloqueio...</p>`;
+      }
+      return;
+    }
+
+    if (state.phase === "inquisitor_inspect" && state.pending) {
+      title.textContent = "INSPEÇÃO DO INQUISIDOR";
+      if (state.pending.actor_id === state.me.id) {
+        const role = metaData?.roles?.[state.pending.inspected_role];
+        status.textContent = `Você inspecionou uma carta de ${state.pending.target_name}.`;
+        box.innerHTML = `<p style="font-weight:700;margin-bottom:10px;">Carta observada: ${escapeHtml(role ? `${role.icon} ${role.name}` : "influência desconhecida")}</p>`;
+        const replaceBtn = document.createElement("button");
+        replaceBtn.className = "btn btn-primary full-width";
+        replaceBtn.style.marginBottom = "8px";
+        replaceBtn.textContent = "🔄 Forçar troca da carta";
+        replaceBtn.disabled = state.deck_count < 1;
+        replaceBtn.onclick = () => socket.emit("inquisitor_choice", { force_exchange: true });
+        box.appendChild(replaceBtn);
+        const keepBtn = document.createElement("button");
+        keepBtn.className = "btn btn-outline full-width";
+        keepBtn.textContent = "Manter a carta";
+        keepBtn.onclick = () => socket.emit("inquisitor_choice", { force_exchange: false });
+        box.appendChild(keepBtn);
+      } else {
+        status.textContent = `${state.pending.actor_name} está inspecionando uma carta.`;
+        box.innerHTML = `<p class="hint-text">Aguardando a decisão do Inquisidor...</p>`;
       }
       return;
     }
