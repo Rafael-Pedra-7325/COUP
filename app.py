@@ -18,7 +18,6 @@ from coup_engine import CoupPlayer, CoupRoom, generate_room_code
 ASYNC_MODE = "threading"
 
 app = Flask(__name__)
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 
 _origins = os.environ.get("ALLOWED_ORIGINS", "").strip()
@@ -37,6 +36,10 @@ socketio = SocketIO(
     ping_timeout=60,
     ping_interval=25,
 )
+
+# ProxyFix precisa ficar por fora do middleware Socket.IO para que também veja
+# os handshakes WebSocket encaminhados pelo proxy HTTPS do Render.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 rooms = {}
 sid_to_session = {}
