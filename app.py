@@ -20,11 +20,8 @@ ASYNC_MODE = "threading"
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 
-_origins = os.environ.get("ALLOWED_ORIGINS", "").strip()
-if not _origins:
-    # Flask-SocketIO applies its same-origin policy when this is None.
-    ALLOWED_ORIGINS = None
-elif _origins == "*":
+_origins = os.environ.get("ALLOWED_ORIGINS", "*").strip()
+if not _origins or _origins == "*":
     ALLOWED_ORIGINS = "*"
 else:
     ALLOWED_ORIGINS = [o.strip() for o in _origins.split(",") if o.strip()]
@@ -180,22 +177,28 @@ def handle_connect():
 def handle_create_room(data):
     ensure_timer_started()
     from flask import request as sock_request
-    data = data or {}
-    name = (data.get("name") or "Comandante").strip()
-    avatar = data.get("avatar") or "🕶️"
-    token = data.get("token")
-    detach_current_sid_from_other_room(sock_request.sid)
+    try:
+        data = data if isinstance(data, dict) else {}
+        name = str(data.get("name") or "Comandante").strip()[:18] or "Comandante"
+        avatar = data.get("avatar") or "🕶️"
+        token = data.get("token")
+        sid = sock_request.sid
+        detach_current_sid_from_other_room(sid)
 
-    with state_lock:
-        code = generate_room_code(rooms.keys())
-        host = CoupPlayer(name=name, sid=sock_request.sid, avatar=avatar, token=token)
-        room = CoupRoom(code=code, host_player=host)
-        rooms[code] = room
-        sid_to_session[sock_request.sid] = {"room_code": code, "token": host.token}
+        with state_lock:
+            code = generate_room_code(rooms.keys())
+            host = CoupPlayer(name=name, sid=sid, avatar=avatar, token=token)
+            room = CoupRoom(code=code, host_player=host)
+            rooms[code] = room
+            sid_to_session[sid] = {"room_code": code, "token": host.token}
 
-    join_room(code)
-    emit("joined_success", {"room_code": code, "token": host.token})
-    broadcast_room_state(code)
+        join_room(code)
+        emit("joined_success", {"room_code": code, "token": host.token})
+        broadcast_room_state(code)
+        app.logger.info("Sala %s criada por SID %s", code, sid)
+    except Exception:
+        app.logger.exception("Falha ao criar sala")
+        emit("error_msg", {"message": "Não foi possível criar a sala. Tente novamente."})
 
 
 @socketio.on("join_room_request")
