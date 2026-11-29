@@ -1,0 +1,1024 @@
+# -*- coding: utf-8 -*-
+"""
+Motor completo do jogo COUP para 2 a 10 jogadores.
+Suporta turnos, contestações (Challenge), bloqueios (Counteraction),
+Reformation (Lealistas/Reformistas + Tesouro), Inquisidor, Golpe Cirúrgico,
+bots de preenchimento/teste e sementes únicas por partida.
+"""
+
+import random
+import secrets
+import time
+import uuid
+from coup_data import GAME_MODES, MUTATORS, ROLES, AVATARS
+
+
+def generate_room_code(existing_codes):
+    chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for _ in range(200):
+        code = "".join(random.choices(chars, k=5))
+        if code not in existing_codes:
+            return code
+    return "".join(random.choices(chars, k=6))
+
+
+class InfluenceCard:
+    def __init__(self, role_id):
+        self.uid = uuid.uuid4().hex[:8]
+        self.role_id = role_id
+        self.revealed = False
+
+    def to_public(self, owner_view=False):
+        role = ROLES[self.role_id]
+        if self.revealed or owner_view:
+            return {
+                "uid": self.uid,
+                "role_id": self.role_id,
+                "name": role["name"],
+                "icon": role["icon"],
+                "color": role["color"],
+                "revealed": self.revealed,
+            }
+        return {
+            "uid": self.uid,
+            "role_id": None,
+            "name": "Influência Oculta",
+            "icon": "🂠",
+            "color": "#64748b",
+            "revealed": False,
+        }
+
+
+class CoupPlayer:
+    def __init__(self, name, sid, avatar=None, token=None, is_bot=False):
+        self.token = token or str(uuid.uuid4())
+        self.pid = uuid.uuid4().hex[:10]
+        self.sid = sid
+        self.name = (name or ("Bot " + self.pid[:4])).strip()[:18]
+        self.avatar = avatar if avatar in AVATARS else random.choice(AVATARS)
+        self.coins = 2
+        self.cards = []  # list[InfluenceCard]
+        self.faction = "loyalist"  # "loyalist" | "reformist"
+        self.connected = True
+        self.is_bot = is_bot
+        self.last_seen = time.time()
+
+    @property
+    def alive_cards(self):
+        return [c for c in self.cards if not c.revealed]
+
+    @property
+    def alive(self):
+        return len(self.alive_cards) > 0
+
+    def has_role(self, role_id):
+        return any((not c.revealed) and c.role_id == role_id for c in self.cards)
+
+    def to_public(self, is_host=False, is_turn=False):
+        return {
+            "id": self.pid,
+            "name": self.name,
+            "avatar": self.avatar,
+            "coins": self.coins,
+            "alive": self.alive,
+            "alive_count": len(self.alive_cards),
+            "cards": [c.to_public(owner_view=False) for c in self.cards],
+            "faction": self.faction,
+            "is_host": is_host,
+            "is_turn": is_turn,
+            "is_bot": self.is_bot,
+            "connected": self.connected,
+        }
+
+
+class CoupRoom:
+    MIN_PLAYERS = 2
+    MAX_PLAYERS = 10
+    HOST_GRACE_SECONDS = 20
+
+    def __init__(self, code, host_player):
+        self.code = code
+        self.created_at = time.time()
+        self.last_activity = time.time()
+        self.players = {host_player.token: host_player}
+        self.player_order = [host_player.token]
+        self.host_token = host_player.token
+
+        self.config = {
+            "mode": "classico",
+            "max_players": 10,
+            "timer_seconds": 35,
+            "random_mutator": True,
+            "selected_mutator": "none",
+            "active_roles": ["duke", "assassin", "captain", "ambassador", "contessa"],
+        }
+
+        self.match_seed = secrets.token_hex(6)
+        self.mutator = MUTATORS[0]
+        self.phase = "lobby"  # lobby | turn_action | challenge_action | block_window | challenge_block | choose_loss | exchange_choice | inquisitor_inspect | game_over
+        self.turn_token = None
+        self.turn_number = 0
+
+        self.court_deck = []  # list[str role_id]
+        self.treasury_reserve = 0
+        self.pending = None
+        self.logs = []
+        self.winner_info = None
+
+        self.timer_remaining = 0
+        self.timer_active = False
+
+    def touch(self):
+        self.last_activity = time.time()
+
+    def token_from_pid(self, pid):
+        for t, p in self.players.items():
+            if p.pid == pid:
+                return t
+        return None
+
+    def pid_of(self, token):
+        p = self.players.get(token)
+        return p.pid if p else None
+
+    def human_tokens(self):
+        return [t for t in self.player_order if t in self.players and not self.players[t].is_bot]
+
+    def alive_tokens(self):
+        return [t for t in self.player_order if t in self.players and self.players[t].alive]
+
+    def _log(self, msg):
+        self.logs.insert(0, {"id": uuid.uuid4().hex[:6], "text": msg, "ts": int(time.time())})
+        self.logs = self.logs[:40]
+
+    def _uses_factions(self):
+        return self.config["mode"] in ("reformation", "total_chaos")
+
+    def _uses_inquisitor(self):
+        return self.config["mode"] in ("inquisition", "total_chaos")
+
+    def _uses_targeted_coup(self):
+        return self.config["mode"] in ("targeted_coup", "total_chaos")
+
+    def _coup_cost(self):
+        return 8 if self.mutator["id"] == "inflation" else 7
+
+    def _assassinate_cost(self):
+        return 4 if self.mutator["id"] == "inflation" else 3
+
+    def _foreign_aid_amount(self):
+        return 3 if self.mutator["id"] == "stimulus" else 2
+
+    def _all_same_faction(self):
+        alive = [self.players[t] for t in self.alive_tokens()]
+        if not alive:
+            return True
+        first = alive[0].faction
+        return all(p.faction == first for p in alive)
+
+    def add_player(self, name, sid, avatar=None, token=None, is_bot=False):
+        self.touch()
+        if token and token in self.players:
+            p = self.players[token]
+            p.sid = sid
+            p.connected = True
+            p.last_seen = time.time()
+            if name and name.strip():
+                p.name = name.strip()[:18]
+            if avatar in AVATARS:
+                p.avatar = avatar
+            return p, True, None
+
+        if len(self.player_order) >= self.config["max_players"]:
+            return None, False, f"Sala cheia (máximo {self.config['max_players']} jogadores)."
+
+        base = (name or "Jogador").strip()[:18] or "Jogador"
+        existing = {p.name.lower() for p in self.players.values()}
+        final_name = base
+        idx = 2
+        while final_name.lower() in existing:
+            final_name = f"{base[:15]} {idx}"
+            idx += 1
+
+        p = CoupPlayer(final_name, sid, avatar=avatar, token=token, is_bot=is_bot)
+        self.players[p.token] = p
+        self.player_order.append(p.token)
+        return p, False, None
+
+    def add_bot(self, requester_token):
+        if requester_token != self.host_token or self.phase != "lobby":
+            return False, "Apenas o anfitrião pode adicionar bots no Lobby."
+        if len(self.player_order) >= self.config["max_players"]:
+            return False, "Limite de 10 jogadores atingido."
+        bot_names = ["Vespera", "Kael", "Nyx", "Moros", "Sable", "Orion", "Lyra", "Zed", "Rhea"]
+        used = {p.name for p in self.players.values()}
+        available = [n for n in bot_names if f"🤖 {n}" not in used]
+        chosen = random.choice(available) if available else f"Unit-{len(self.player_order)+1}"
+        self.add_player(f"🤖 {chosen}", sid=None, avatar="🤖", is_bot=True)
+        return True, None
+
+    def disconnect_player(self, sid):
+        for t, p in self.players.items():
+            if p.sid == sid:
+                p.connected = False
+                p.last_seen = time.time()
+                return t
+        return None
+
+    def remove_player(self, token):
+        if token not in self.players:
+            return False
+        p = self.players.pop(token)
+        if token in self.player_order:
+            self.player_order.remove(token)
+
+        humans = self.human_tokens()
+        if self.host_token == token:
+            self.host_token = humans[0] if humans else None
+
+        if self.phase != "lobby":
+            alive = self.alive_tokens()
+            if len(alive) <= 1:
+                self._finish_game(alive[0] if alive else None)
+            elif self.turn_token == token:
+                self._advance_turn()
+        return True
+
+    def update_config(self, requester_token, data):
+        if requester_token != self.host_token or self.phase != "lobby":
+            return False, "Apenas o anfitrião pode alterar as configurações no Lobby."
+
+        mode = data.get("mode", self.config["mode"])
+        if mode in GAME_MODES:
+            self.config["mode"] = mode
+
+        max_p = int(data.get("max_players", self.config["max_players"]))
+        self.config["max_players"] = max(2, min(10, max_p))
+
+        timer_s = int(data.get("timer_seconds", self.config["timer_seconds"]))
+        self.config["timer_seconds"] = 20 if mode == "relampago" else max(0, min(120, timer_s))
+
+        self.config["random_mutator"] = bool(data.get("random_mutator", self.config["random_mutator"]))
+        mut_id = data.get("selected_mutator", self.config["selected_mutator"])
+        if any(m["id"] == mut_id for m in MUTATORS):
+            self.config["selected_mutator"] = mut_id
+
+        roles = data.get("active_roles")
+        if isinstance(roles, list) and len(roles) >= 3:
+            valid = [r for r in roles if r in ROLES]
+            if valid:
+                self.config["active_roles"] = valid
+
+        self.touch()
+        return True, None
+
+    def _build_court_deck(self, player_count):
+        mode = self.config["mode"]
+        if mode in ("inquisition", "total_chaos"):
+            role_ids = [r for r in self.config["active_roles"] if r != "ambassador"]
+            if "inquisitor" not in role_ids:
+                role_ids.append("inquisitor")
+        elif mode == "promo_chaos":
+            role_ids = list(dict.fromkeys(self.config["active_roles"] + ["bureaucrat", "speculator", "jester", "socialist"]))
+        else:
+            role_ids = list(self.config["active_roles"])
+
+        # Escalonamento oficial para 2 a 10 jogadores (3 cópias até 6; 4 cópias em 7-8; 5 cópias em 9-10)
+        copies = 3 if player_count <= 6 else (4 if player_count <= 8 else 5)
+        deck = []
+        for r in role_ids:
+            deck.extend([r] * copies)
+        random.shuffle(deck)
+        return deck
+
+    def start_game(self, requester_token):
+        if requester_token != self.host_token:
+            return False, "Apenas o anfitrião pode iniciar a partida."
+        if len(self.player_order) < self.MIN_PLAYERS:
+            return False, "É necessário pelo menos 2 jogadores para iniciar."
+
+        self.match_seed = secrets.token_hex(6)
+        rng = random.Random(self.match_seed)
+
+        if self.config["random_mutator"]:
+            self.mutator = rng.choice(MUTATORS)
+        else:
+            self.mutator = next((m for m in MUTATORS if m["id"] == self.config["selected_mutator"]), MUTATORS[0])
+
+        # Embaralha a ordem dos jogadores para que cada partida tenha nova dinâmica de mesa
+        self.player_order = self.player_order[:]
+        rng.shuffle(self.player_order)
+        if self.host_token in self.player_order:
+            # Mantém ordem embaralhada e inicia do primeiro da lista
+            pass
+
+        self.court_deck = self._build_court_deck(len(self.player_order))
+        self.treasury_reserve = 0
+        self.logs = []
+        self.winner_info = None
+        self.pending = None
+        self.turn_number = 0
+
+        starting_cards = 1 if self.mutator["id"] == "sudden_death" else 2
+        starting_coins = 1 if (len(self.player_order) == 2 and self.config["mode"] == "duel_2p") else 2
+
+        for idx, t in enumerate(self.player_order):
+            p = self.players[t]
+            p.coins = starting_coins
+            p.cards = []
+            for _ in range(starting_cards):
+                if self.court_deck:
+                    p.cards.append(InfluenceCard(self.court_deck.pop()))
+            if self._uses_factions():
+                p.faction = "loyalist" if idx % 2 == 0 else "reformist"
+
+        self.phase = "turn_action"
+        self.turn_token = self.player_order[0]
+        self.turn_number = 1
+        self._log(f"🎲 Partida iniciada! Seed #{self.match_seed[:6]} • Mutador: {self.mutator['name']}")
+        self._start_timer()
+        return True, None
+
+    def _start_timer(self):
+        sec = self.config["timer_seconds"]
+        if sec and sec > 0:
+            self.timer_remaining = sec
+            self.timer_active = True
+        else:
+            self.timer_remaining = 0
+            self.timer_active = False
+
+    def _advance_turn(self):
+        alive = self.alive_tokens()
+        if len(alive) <= 1:
+            self._finish_game(alive[0] if alive else None)
+            return
+
+        cur_idx = self.player_order.index(self.turn_token) if self.turn_token in self.player_order else -1
+        for step in range(1, len(self.player_order) + 1):
+            candidate = self.player_order[(cur_idx + step) % len(self.player_order)]
+            if candidate in self.players and self.players[candidate].alive:
+                self.turn_token = candidate
+                break
+
+        self.turn_number += 1
+        self.phase = "turn_action"
+        self.pending = None
+        self._start_timer()
+
+    def _finish_game(self, winner_token):
+        self.phase = "game_over"
+        self.timer_active = False
+        winner = self.players.get(winner_token)
+        self.winner_info = {
+            "winner_id": winner.pid if winner else None,
+            "winner_name": winner.name if winner else "Ninguém",
+            "winner_avatar": winner.avatar if winner else "💀",
+            "winner_coins": winner.coins if winner else 0,
+            "match_seed": self.match_seed,
+            "mutator": self.mutator["name"],
+            "ranking": [
+                {
+                    "name": p.name,
+                    "avatar": p.avatar,
+                    "coins": p.coins,
+                    "alive": p.alive,
+                    "alive_count": len(p.alive_cards),
+                }
+                for p in sorted(
+                    self.players.values(),
+                    key=lambda x: (1 if x.alive else 0, len(x.alive_cards), x.coins),
+                    reverse=True,
+                )
+            ],
+        }
+        self._log(f"🏆 {self.winner_info['winner_avatar']} {self.winner_info['winner_name']} venceu a partida!")
+
+    def perform_action(self, actor_token, action_type, target_pid=None, guessed_role=None):
+        self.touch()
+        if self.phase != "turn_action":
+            return False, "Aguarde a fase de escolha de ação."
+        if actor_token != self.turn_token:
+            return False, "Não é o seu turno!"
+
+        actor = self.players.get(actor_token)
+        if not actor or not actor.alive:
+            return False, "Jogador inativo."
+
+        coup_cost = self._coup_cost()
+        if actor.coins >= 10 and action_type != "coup":
+            return False, "Você tem 10+ moedas! É obrigatório executar um Golpe de Estado (Coup)."
+
+        target_token = self.token_from_pid(target_pid) if target_pid else None
+        target = self.players.get(target_token) if target_token else None
+
+        needs_target = action_type in ("coup", "assassinate", "steal", "convert", "inquire", "disorder")
+        if needs_target:
+            if not target or not target.alive or target_token == actor_token:
+                return False, "Escolha um alvo válido e vivo."
+            if self._uses_factions() and not self._all_same_faction():
+                if action_type in ("coup", "assassinate", "steal") and target.faction == actor.faction:
+                    return False, "No modo Reformation, você não pode atacar um aliado da mesma facção!"
+
+        # 1. Renda (Income) - inquestionável e não bloqueável
+        if action_type == "income":
+            actor.coins += 1
+            self._log(f"💵 {actor.name} pegou Renda (+1 moeda).")
+            self._advance_turn()
+            return True, None
+
+        # 2. Golpe de Estado (Coup) - inquestionável e não bloqueável
+        if action_type == "coup":
+            if actor.coins < coup_cost:
+                return False, f"Golpe de Estado custa {coup_cost} moedas."
+            actor.coins -= coup_cost
+            req_role = guessed_role if (self._uses_targeted_coup() and guessed_role in ROLES) else None
+            self._log(f"💥 {actor.name} aplicou Golpe de Estado em {target.name}!" + (f" (Alvo declarado: {ROLES[req_role]['name']})" if req_role else ""))
+            self._queue_loss(target_token, reason="coup", attacker_token=actor_token, targeted_role=req_role)
+            return True, None
+
+        # 3. Converter Facção (Reformation)
+        if action_type == "convert":
+            if not self._uses_factions():
+                return False, "Conversão disponível apenas no modo Reformation/Caos."
+            self_convert = target_token == actor_token or target_pid == "self"
+            if self_convert:
+                if actor.coins < 1:
+                    return False, "Converter sua facção custa 1 moeda."
+                actor.coins -= 1
+                self.treasury_reserve += 1
+                actor.faction = "reformist" if actor.faction == "loyalist" else "loyalist"
+                self._log(f"🔄 {actor.name} converteu sua própria facção para {actor.faction.upper()}.")
+            else:
+                if actor.coins < 2:
+                    return False, "Converter outro jogador custa 2 moedas."
+                actor.coins -= 2
+                self.treasury_reserve += 2
+                target.faction = "reformist" if target.faction == "loyalist" else "loyalist"
+                self._log(f"🔄 {actor.name} converteu {target.name} para {target.faction.upper()}.")
+            self._advance_turn()
+            return True, None
+
+        # 4. Desvio do Tesouro (Embezzle - Reformation)
+        if action_type == "embezzle":
+            if not self._uses_factions():
+                return False, "Desvio do Tesouro disponível apenas no modo Reformation/Caos."
+            if actor.has_role("duke"):
+                return False, "Você não pode desviar o tesouro se possui o Duque!"
+            self.pending = {
+                "kind": "action",
+                "action": "embezzle",
+                "actor": actor_token,
+                "target": None,
+                "claim_role": None,
+                "forbids_role": "duke",
+                "blockable_by": [],
+            }
+            self.phase = "challenge_action"
+            self._log(f"🏦 {actor.name} tenta desviar {self.treasury_reserve} moeda(s) da Reserva (alegando NÃO ter Duque)!")
+            self._start_timer()
+            return True, None
+
+        # 5. Ajuda Externa (Foreign Aid) - não contestável, bloqueável por Duque/Burocrata/Especulador
+        if action_type == "foreign_aid":
+            self.pending = {
+                "kind": "action",
+                "action": "foreign_aid",
+                "actor": actor_token,
+                "target": None,
+                "claim_role": None,
+                "blockable_by": ["duke", "bureaucrat", "speculator"],
+            }
+            self.phase = "block_window"
+            self._log(f"🤝 {actor.name} pediu Ajuda Externa (+{self._foreign_aid_amount()} moedas). Alguém bloqueia?")
+            self._start_timer()
+            return True, None
+
+        # 6. Ações de Personagem (contestáveis)
+        role_map = {
+            "tax": ("duke", []),
+            "assassinate": ("assassin", ["contessa"]),
+            "steal": ("captain", ["captain", "ambassador", "inquisitor", "jester", "socialist"]),
+            "exchange": ("ambassador", []),
+            "inquire": ("inquisitor", []),
+            "cooperate": ("bureaucrat", []),
+            "gamble": ("speculator", []),
+            "disorder": ("jester", ["jester"]),
+            "share": ("socialist", []),
+        }
+        if action_type not in role_map:
+            return False, "Ação desconhecida."
+
+        claim_role, block_roles = role_map[action_type]
+        if action_type == "assassinate":
+            cost = self._assassinate_cost()
+            if actor.coins < cost:
+                return False, f"Assassinar custa {cost} moedas."
+            actor.coins -= cost
+
+        self.pending = {
+            "kind": "action",
+            "action": action_type,
+            "actor": actor_token,
+            "target": target_token,
+            "claim_role": claim_role,
+            "blockable_by": block_roles,
+            "cost_paid": self._assassinate_cost() if action_type == "assassinate" else 0,
+        }
+        self.phase = "challenge_action"
+        role_obj = ROLES[claim_role]
+        alvo_txt = f" em {target.name}" if target else ""
+        self._log(f"{role_obj['icon']} {actor.name} declara {role_obj['name']} ({role_obj['action_label']}){alvo_txt}.")
+        self._start_timer()
+        return True, None
+
+    def pass_window(self, player_token):
+        self.touch()
+        if player_token not in self.players or not self.players[player_token].alive:
+            return False, "Jogador inválido."
+
+        if self.phase == "challenge_action":
+            if player_token == self.pending["actor"]:
+                return False, "Você não pode contestar a si mesmo."
+            self.pending.setdefault("passed", set()).add(player_token)
+            others = [t for t in self.alive_tokens() if t != self.pending["actor"]]
+            if all(t in self.pending["passed"] for t in others):
+                self._after_action_unchallenged()
+            return True, None
+
+        if self.phase == "block_window":
+            if player_token == self.pending["actor"]:
+                return False, "Você não pode bloquear sua própria ação."
+            self.pending.setdefault("passed_block", set()).add(player_token)
+            others = [t for t in self.alive_tokens() if t != self.pending["actor"]]
+            if all(t in self.pending["passed_block"] for t in others):
+                self._resolve_action_effect()
+            return True, None
+
+        if self.phase == "challenge_block":
+            blocker = self.pending.get("blocker")
+            if player_token == blocker:
+                return False, "Você não pode contestar seu próprio bloqueio."
+            self.pending.setdefault("passed_block_challenge", set()).add(player_token)
+            others = [t for t in self.alive_tokens() if t != blocker]
+            if all(t in self.pending["passed_block_challenge"] for t in others):
+                self._log(f"🛡️ Bloqueio de {self.players[blocker].name} aceito! Ação cancelada.")
+                self._advance_turn()
+            return True, None
+
+        return False, "Nenhuma janela de reação aberta."
+
+    def challenge_claim(self, challenger_token):
+        self.touch()
+        if challenger_token not in self.players or not self.players[challenger_token].alive:
+            return False, "Jogador inválido."
+
+        if self.phase == "challenge_action":
+            actor_token = self.pending["actor"]
+            if challenger_token == actor_token:
+                return False, "Você não pode contestar a si mesmo."
+
+            actor = self.players[actor_token]
+            challenger = self.players[challenger_token]
+
+            # Caso especial: Embezzle (alega NÃO ter Duque)
+            if self.pending.get("action") == "embezzle":
+                has_duke = actor.has_role("duke")
+                if has_duke:
+                    self._log(f"⚡ {challenger.name} contestou o Desvio e {actor.name} TINHA Duque! Desvio falhou.")
+                    self._queue_loss(challenger_token, reason="lost_challenge", next_action="advance")
+                else:
+                    self._log(f"⚡ {challenger.name} contestou o Desvio, mas {actor.name} NÃO tinha Duque! {challenger.name} perde influência.")
+                    self._queue_loss(challenger_token, reason="lost_challenge", next_action="resolve_embezzle")
+                return True, None
+
+            claim_role = self.pending["claim_role"]
+            matching = next((c for c in actor.alive_cards if c.role_id == claim_role), None)
+
+            if matching:
+                # Ator provou que tem o personagem: substitui carta e contestador perde vida
+                self.court_deck.append(matching.role_id)
+                random.shuffle(self.court_deck)
+                if self.court_deck:
+                    matching.role_id = self.court_deck.pop()
+                if self.mutator["id"] == "paranoia":
+                    actor.coins += 1
+                self._log(f"🛡️ {actor.name} provou {ROLES[claim_role]['name']}! {challenger.name} perdeu a contestação.")
+                self._queue_loss(challenger_token, reason="lost_challenge", next_action="resolve_action")
+            else:
+                # Ator mentiu: devolve custo de assassinato (se houver), ator perde vida e ação falha
+                if self.pending.get("action") == "assassinate":
+                    actor.coins += self.pending.get("cost_paid", 3)
+                if self.mutator["id"] == "paranoia":
+                    challenger.coins += 1
+                self._log(f"💥 Blefe exposto! {actor.name} não tinha {ROLES[claim_role]['name']} e perde uma influência.")
+                self._queue_loss(actor_token, reason="caught_bluff", next_action="advance")
+            return True, None
+
+        if self.phase == "challenge_block":
+            blocker_token = self.pending.get("blocker")
+            block_role = self.pending.get("block_role")
+            if not blocker_token or challenger_token == blocker_token:
+                return False, "Contestação inválida."
+
+            blocker = self.players[blocker_token]
+            challenger = self.players[challenger_token]
+            matching = next((c for c in blocker.alive_cards if c.role_id == block_role), None)
+
+            if matching:
+                self.court_deck.append(matching.role_id)
+                random.shuffle(self.court_deck)
+                if self.court_deck:
+                    matching.role_id = self.court_deck.pop()
+                if self.mutator["id"] == "paranoia":
+                    blocker.coins += 1
+                self._log(f"🛡️ {blocker.name} provou {ROLES[block_role]['name']} e bloqueou a ação! {challenger.name} perde influência.")
+                self._queue_loss(challenger_token, reason="lost_block_challenge", next_action="advance")
+            else:
+                if self.mutator["id"] == "paranoia":
+                    challenger.coins += 1
+                self._log(f"💥 Bloqueio falso! {blocker.name} não tinha {ROLES[block_role]['name']} e perde influência. Ação prossegue!")
+                self._queue_loss(blocker_token, reason="failed_block", next_action="resolve_action")
+            return True, None
+
+        return False, "Nada para contestar agora."
+
+    def declare_block(self, blocker_token, block_role):
+        self.touch()
+        if self.phase not in ("block_window", "challenge_action"):
+            return False, "Não é possível bloquear neste momento."
+        if blocker_token == self.pending["actor"]:
+            return False, "Você não pode bloquear sua própria ação."
+        blocker = self.players.get(blocker_token)
+        if not blocker or not blocker.alive:
+            return False, "Jogador inválido."
+
+        allowed = self.pending.get("blockable_by", [])
+        if block_role not in allowed:
+            return False, "Esse personagem não pode bloquear esta ação."
+
+        if self.phase == "challenge_action" and self.pending.get("action") == "assassinate":
+            if blocker_token != self.pending.get("target"):
+                return False, "Apenas o alvo do assassinato pode declarar Condessa."
+
+        self.pending["blocker"] = blocker_token
+        self.pending["block_role"] = block_role
+        self.pending["passed_block_challenge"] = set()
+        self.phase = "challenge_block"
+        self._log(f"🛡️ {blocker.name} bloqueia usando {ROLES[block_role]['name']}!")
+        self._start_timer()
+        return True, None
+
+    def _after_action_unchallenged(self):
+        if self.pending.get("blockable_by"):
+            self.phase = "block_window"
+            self.pending["passed_block"] = set()
+            self._start_timer()
+        else:
+            self._resolve_action_effect()
+
+    def _resolve_action_effect(self):
+        act = self.pending["action"]
+        actor = self.players[self.pending["actor"]]
+        target = self.players.get(self.pending.get("target"))
+
+        if act == "embezzle":
+            gained = self.treasury_reserve
+            self.treasury_reserve = 0
+            actor.coins += gained
+            self._log(f"🏦 {actor.name} desviou {gained} moeda(s) da Reserva do Tesouro!")
+            self._advance_turn()
+            return
+
+        if act == "foreign_aid":
+            amt = self._foreign_aid_amount()
+            actor.coins += amt
+            self._log(f"🤝 {actor.name} recebeu +{amt} moedas de Ajuda Externa.")
+            self._advance_turn()
+            return
+
+        if act == "tax":
+            actor.coins += 3
+            self._log(f"👑 {actor.name} cobrou Taxa (+3 moedas).")
+            self._advance_turn()
+            return
+
+        if act == "steal":
+            if target and target.alive:
+                stolen = min(2, target.coins)
+                target.coins -= stolen
+                actor.coins += stolen
+                self._log(f"⚓ {actor.name} extorquiu {stolen} moeda(s) de {target.name}.")
+            self._advance_turn()
+            return
+
+        if act == "assassinate":
+            if target and target.alive:
+                self._log(f"🗡️ {actor.name} executou o assassinato contra {target.name}!")
+                self._queue_loss(target.token, reason="assassinate", next_action="advance")
+            else:
+                self._advance_turn()
+            return
+
+        if act == "exchange":
+            drawn = []
+            for _ in range(2):
+                if self.court_deck:
+                    drawn.append(InfluenceCard(self.court_deck.pop()))
+            pool = actor.alive_cards + drawn
+            self.phase = "exchange_choice"
+            self.pending["exchange_pool"] = [c.role_id for c in pool]
+            self.pending["keep_count"] = len(actor.alive_cards)
+            self._start_timer()
+            return
+
+        if act == "inquire":
+            drawn = []
+            if self.court_deck:
+                drawn.append(InfluenceCard(self.court_deck.pop()))
+            pool = actor.alive_cards + drawn
+            self.phase = "exchange_choice"
+            self.pending["exchange_pool"] = [c.role_id for c in pool]
+            self.pending["keep_count"] = len(actor.alive_cards)
+            self._start_timer()
+            return
+
+        if act == "cooperate":
+            actor.coins += 3
+            if target and target.alive:
+                target.coins += 1
+                self._log(f"📋 {actor.name} pegou +3 moedas e deu +1 a {target.name} (Cooperação).")
+            else:
+                self._log(f"📋 {actor.name} pegou +3 moedas (Cooperação).")
+            self._advance_turn()
+            return
+
+        if act == "gamble":
+            bonus = min(5, actor.coins)
+            actor.coins += bonus
+            self._log(f"📈 {actor.name} especulou e recebeu +{bonus} moeda(s).")
+            self._advance_turn()
+            return
+
+        if act == "disorder":
+            drawn = []
+            if self.court_deck:
+                drawn.append(InfluenceCard(self.court_deck.pop()))
+            if target and target.alive:
+                t_card = random.choice(target.alive_cards)
+                drawn.append(t_card)
+                target.cards.remove(t_card)
+            pool = actor.alive_cards + drawn
+            self.phase = "exchange_choice"
+            self.pending["exchange_pool"] = [c.role_id for c in pool]
+            self.pending["keep_count"] = len(actor.alive_cards)
+            self._start_timer()
+            return
+
+        if act == "share":
+            total_taken = 0
+            for t in self.alive_tokens():
+                if t != actor.token:
+                    p = self.players[t]
+                    if p.coins > 0:
+                        p.coins -= 1
+                        total_taken += 1
+            actor.coins += total_taken
+            self._log(f"🚩 {actor.name} partilhou e recolheu {total_taken} moeda(s) da mesa.")
+            self._advance_turn()
+            return
+
+        self._advance_turn()
+
+    def _queue_loss(self, victim_token, reason, attacker_token=None, targeted_role=None, next_action="advance"):
+        victim = self.players.get(victim_token)
+        if not victim or not victim.alive:
+            if next_action == "advance":
+                self._advance_turn()
+            elif next_action == "resolve_action":
+                self._resolve_action_effect()
+            elif next_action == "resolve_embezzle":
+                self._resolve_action_effect()
+            return
+
+        # Golpe Cirúrgico com acerto exato
+        if targeted_role:
+            matched = next((c for c in victim.alive_cards if c.role_id == targeted_role), None)
+            if matched:
+                matched.revealed = True
+                self._log(f"🎯 Golpe Cirúrgico certeiro! {victim.name} perdeu {ROLES[targeted_role]['name']}.")
+                alive = self.alive_tokens()
+                if len(alive) <= 1:
+                    self._finish_game(alive[0] if alive else None)
+                else:
+                    self._advance_turn()
+                return
+            else:
+                self._log(f"💨 Golpe Cirúrgico errou! {victim.name} não tinha {ROLES[targeted_role]['name']}.")
+                self._advance_turn()
+                return
+
+        if len(victim.alive_cards) == 1:
+            victim.alive_cards[0].revealed = True
+            self._log(f"💀 {victim.name} perdeu sua última influência e foi eliminado!")
+            alive = self.alive_tokens()
+            if len(alive) <= 1:
+                self._finish_game(alive[0] if alive else None)
+                return
+            if next_action == "advance":
+                self._advance_turn()
+            elif next_action == "resolve_action":
+                self._resolve_action_effect()
+            elif next_action == "resolve_embezzle":
+                self._resolve_action_effect()
+            return
+
+        self.phase = "choose_loss"
+        self.pending = {
+            "kind": "loss",
+            "victim": victim_token,
+            "reason": reason,
+            "next_action": next_action,
+        }
+        self._start_timer()
+
+    def choose_loss_card(self, player_token, card_uid):
+        self.touch()
+        if self.phase != "choose_loss" or not self.pending:
+            return False, "Nenhuma perda de influência pendente."
+        if player_token != self.pending["victim"]:
+            return False, "Apenas o jogador afetado escolhe qual carta revelar."
+
+        victim = self.players[player_token]
+        card = next((c for c in victim.alive_cards if c.uid == card_uid), None)
+        if not card:
+            return False, "Carta inválida."
+
+        card.revealed = True
+        self._log(f"🃏 {victim.name} revelou {ROLES[card.role_id]['name']} e perdeu 1 influência.")
+
+        alive = self.alive_tokens()
+        if len(alive) <= 1:
+            self._finish_game(alive[0] if alive else None)
+            return True, None
+
+        next_act = self.pending.get("next_action", "advance")
+        if next_act == "resolve_action":
+            self.pending = {
+                "kind": "action",
+                "action": self.turn_token,
+            }
+            # Se veio de contestação de ação, re-executa efeito
+            self._advance_turn()
+        else:
+            self._advance_turn()
+        return True, None
+
+    def complete_exchange(self, player_token, kept_role_ids):
+        self.touch()
+        if self.phase != "exchange_choice" or not self.pending:
+            return False, "Nenhuma troca em andamento."
+        if player_token != self.pending["actor"]:
+            return False, "Apenas o jogador ativo conclui a troca."
+
+        actor = self.players[player_token]
+        pool = list(self.pending["exchange_pool"])
+        keep_count = self.pending["keep_count"]
+
+        if not isinstance(kept_role_ids, list) or len(kept_role_ids) != keep_count:
+            return False, f"Selecione exatamente {keep_count} carta(s) para manter."
+
+        temp_pool = pool[:]
+        kept_cards = []
+        for r in kept_role_ids:
+            if r in temp_pool:
+                temp_pool.remove(r)
+                kept_cards.append(InfluenceCard(r))
+            else:
+                return False, "Seleção de cartas inválida."
+
+        revealed_old = [c for c in actor.cards if c.revealed]
+        actor.cards = revealed_old + kept_cards
+
+        self.court_deck.extend(temp_pool)
+        random.shuffle(self.court_deck)
+        self._log(f"🎭 {actor.name} concluiu a troca de cartas.")
+        self._advance_turn()
+        return True, None
+
+    def tick_timer(self):
+        if not self.timer_active or self.timer_remaining <= 0:
+            return False
+        self.timer_remaining -= 1
+        if self.timer_remaining <= 0:
+            self.timer_active = False
+            if self.phase == "turn_action" and self.turn_token:
+                self.perform_action(self.turn_token, "income")
+                return True
+            if self.phase in ("challenge_action", "block_window", "challenge_block"):
+                if self.phase == "challenge_action":
+                    self._after_action_unchallenged()
+                elif self.phase == "block_window":
+                    self._resolve_action_effect()
+                elif self.phase == "challenge_block":
+                    self._advance_turn()
+                return True
+            if self.phase == "choose_loss" and self.pending:
+                victim = self.players.get(self.pending.get("victim"))
+                if victim and victim.alive_cards:
+                    self.choose_loss_card(victim.token, victim.alive_cards[0].uid)
+                    return True
+            if self.phase == "exchange_choice" and self.pending:
+                pool = self.pending.get("exchange_pool", [])
+                kc = self.pending.get("keep_count", 1)
+                self.complete_exchange(self.pending["actor"], pool[:kc])
+                return True
+        return False
+
+    def maintenance(self, now=None):
+        now = now or time.time()
+        humans = [self.players[t] for t in self.human_tokens()]
+        if not humans:
+            return False
+        host = self.players.get(self.host_token)
+        if host and not host.connected and now - host.last_seen > self.HOST_GRACE_SECONDS:
+            new_host = next((p for p in humans if p.connected), None)
+            if new_host:
+                self.host_token = new_host.token
+                return True
+        return False
+
+    def reset_to_lobby(self, requester_token):
+        if requester_token != self.host_token:
+            return False, "Apenas o anfitrião pode voltar ao Lobby."
+        self.phase = "lobby"
+        self.timer_active = False
+        self.pending = None
+        self.winner_info = None
+        return True, None
+
+    def get_state_for_player(self, viewer_token):
+        viewer = self.players.get(viewer_token)
+        players_public = [
+            p.to_public(
+                is_host=(t == self.host_token),
+                is_turn=(t == self.turn_token and self.phase != "game_over"),
+            )
+            for t in self.player_order
+            if t in self.players
+        ]
+
+        my_cards = [c.to_public(owner_view=True) for c in viewer.cards] if viewer else []
+        pending_public = None
+        if self.pending:
+            pending_public = {
+                k: v for k, v in self.pending.items()
+                if k not in ("passed", "passed_block", "passed_block_challenge")
+            }
+            if "actor" in pending_public:
+                pending_public["actor_id"] = self.pid_of(pending_public["actor"])
+                pending_public["actor_name"] = self.players[pending_public["actor"]].name if pending_public["actor"] in self.players else ""
+            if "target" in pending_public and pending_public["target"]:
+                pending_public["target_id"] = self.pid_of(pending_public["target"])
+                pending_public["target_name"] = self.players[pending_public["target"]].name if pending_public["target"] in self.players else ""
+            if "victim" in pending_public and pending_public["victim"]:
+                pending_public["victim_id"] = self.pid_of(pending_public["victim"])
+                pending_public["victim_name"] = self.players[pending_public["victim"]].name if pending_public["victim"] in self.players else ""
+            if "blocker" in pending_public and pending_public["blocker"]:
+                pending_public["blocker_id"] = self.pid_of(pending_public["blocker"])
+                pending_public["blocker_name"] = self.players[pending_public["blocker"]].name if pending_public["blocker"] in self.players else ""
+
+        return {
+            "room_code": self.code,
+            "phase": self.phase,
+            "turn_number": self.turn_number,
+            "match_seed": self.match_seed,
+            "mutator": self.mutator,
+            "config": self.config,
+            "players": players_public,
+            "host_id": self.pid_of(self.host_token),
+            "turn_id": self.pid_of(self.turn_token),
+            "deck_count": len(self.court_deck),
+            "treasury_reserve": self.treasury_reserve,
+            "uses_factions": self._uses_factions(),
+            "uses_targeted_coup": self._uses_targeted_coup(),
+            "coup_cost": self._coup_cost(),
+            "assassinate_cost": self._assassinate_cost(),
+            "foreign_aid_amount": self._foreign_aid_amount(),
+            "pending": pending_public,
+            "logs": self.logs,
+            "winner": self.winner_info,
+            "timer_remaining": self.timer_remaining,
+            "timer_active": self.timer_active,
+            "me": {
+                "id": viewer.pid if viewer else None,
+                "name": viewer.name if viewer else None,
+                "avatar": viewer.avatar if viewer else None,
+                "coins": viewer.coins if viewer else 0,
+                "faction": viewer.faction if viewer else "loyalist",
+                "alive": viewer.alive if viewer else False,
+                "cards": my_cards,
+                "is_host": (viewer_token == self.host_token),
+                "is_turn": (viewer_token == self.turn_token and self.phase != "game_over"),
+            },
+        }
