@@ -438,7 +438,7 @@
           if (a.needsTarget) {
             let guessed = null;
             if (a.type === "coup" && state.uses_targeted_coup) {
-              const roleChoices = Object.keys(metaData?.roles || {}).join(", ");
+              const roleChoices = (state.available_roles || []).join(", ");
               guessed = prompt(`Golpe Cirúrgico! Digite o ID de um personagem (${roleChoices}) ou deixe vazio:`) || null;
             }
             pendingActionChoice = { action_type: a.type, guessed_role: guessed };
