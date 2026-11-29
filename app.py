@@ -3,6 +3,7 @@
 Servidor Flask + Flask-SocketIO para COUP: Cyber Conspiracy (2 a 10 jogadores).
 """
 
+import functools
 import os
 import secrets
 import threading
@@ -19,6 +20,8 @@ ASYNC_MODE = "threading"
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+# Sempre revalida CSS/JS: depois de cada deploy ninguém fica com script antigo em cache.
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
 _origins = os.environ.get("ALLOWED_ORIGINS", "*").strip()
 if not _origins or _origins == "*":
@@ -42,6 +45,23 @@ rooms = {}
 sid_to_session = {}
 state_lock = threading.RLock()
 timer_task_started = False
+
+
+def safe_handler(fn):
+    """Evita que uma exceção num evento Socket.IO passe em silêncio: loga e avisa o jogador."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:
+            app.logger.exception("Erro no evento %s", fn.__name__)
+            try:
+                emit("error_msg", {"message": "Erro interno do servidor. Tente novamente."})
+            except Exception:
+                pass
+
+    return wrapper
 
 
 def broadcast_room_state(room_code):
@@ -115,6 +135,8 @@ def background_timer_loop():
                         continue
                     if room.maintenance(now):
                         rooms_to_broadcast.append(code)
+                    if room.agent_step(now):
+                        rooms_to_broadcast.append(code)
                     if room.timer_active:
                         changed = room.tick_timer()
                         if changed:
@@ -128,7 +150,7 @@ def background_timer_loop():
                     rooms.pop(code, None)
                     cleanup_sessions_for_deleted_room(code)
 
-            for code in rooms_to_broadcast:
+            for code in dict.fromkeys(rooms_to_broadcast):
                 broadcast_room_state(code)
             for code, payload in ticks_to_emit:
                 socketio.emit("timer_tick", payload, to=code)
@@ -174,6 +196,7 @@ def handle_connect():
 
 
 @socketio.on("create_room")
+@safe_handler
 def handle_create_room(data):
     ensure_timer_started()
     from flask import request as sock_request
@@ -182,6 +205,8 @@ def handle_create_room(data):
         name = str(data.get("name") or "Comandante").strip()[:18] or "Comandante"
         avatar = data.get("avatar") or "🕶️"
         token = data.get("token")
+        if token is not None:
+            token = str(token)[:64]
         sid = sock_request.sid
         detach_current_sid_from_other_room(sid)
 
@@ -202,17 +227,24 @@ def handle_create_room(data):
 
 
 @socketio.on("join_room_request")
+@safe_handler
 def handle_join_room(data):
     ensure_timer_started()
     from flask import request as sock_request
-    data = data or {}
-    code = (data.get("room_code") or "").strip().upper()
-    name = (data.get("name") or "Agente").strip()
+    data = data if isinstance(data, dict) else {}
+    code = str(data.get("room_code") or "").strip().upper()[:6]
+    name = str(data.get("name") or "Agente").strip()[:18] or "Agente"
     avatar = data.get("avatar")
     token = data.get("token")
+    if token is not None:
+        token = str(token)[:64]
     auto_reconnect = bool(data.get("auto_reconnect", False))
 
-    detach_current_sid_from_other_room(sock_request.sid, target_room_code=code)
+    with state_lock:
+        target_exists = code in rooms
+    if target_exists:
+        # Só sai da sala anterior se a nova realmente existe.
+        detach_current_sid_from_other_room(sock_request.sid, target_room_code=code)
 
     with state_lock:
         room = rooms.get(code)
@@ -243,6 +275,7 @@ def handle_join_room(data):
 
 
 @socketio.on("add_bot")
+@safe_handler
 def handle_add_bot():
     from flask import request as sock_request
     with state_lock:
@@ -261,6 +294,7 @@ def handle_add_bot():
 
 
 @socketio.on("leave_room_request")
+@safe_handler
 def handle_leave_room():
     from flask import request as sock_request
     with state_lock:
@@ -288,6 +322,7 @@ def handle_leave_room():
 
 
 @socketio.on("disconnect")
+@safe_handler
 def handle_disconnect():
     from flask import request as sock_request
     code = None
@@ -303,6 +338,7 @@ def handle_disconnect():
 
 
 @socketio.on("update_config")
+@safe_handler
 def handle_update_config(data):
     from flask import request as sock_request
     with state_lock:
@@ -313,7 +349,7 @@ def handle_update_config(data):
         room = rooms.get(code)
         if not room:
             return
-        ok, err = room.update_config(sess["token"], data or {})
+        ok, err = room.update_config(sess["token"], data if isinstance(data, dict) else {})
     if not ok:
         emit("error_msg", {"message": err})
         return
@@ -321,6 +357,7 @@ def handle_update_config(data):
 
 
 @socketio.on("start_game")
+@safe_handler
 def handle_start_game():
     from flask import request as sock_request
     with state_lock:
@@ -340,9 +377,10 @@ def handle_start_game():
 
 
 @socketio.on("perform_action")
+@safe_handler
 def handle_perform_action(data):
     from flask import request as sock_request
-    data = data or {}
+    data = data if isinstance(data, dict) else {}
     with state_lock:
         sess = sid_to_session.get(sock_request.sid)
         if not sess:
@@ -365,6 +403,7 @@ def handle_perform_action(data):
 
 
 @socketio.on("pass_window")
+@safe_handler
 def handle_pass_window():
     from flask import request as sock_request
     with state_lock:
@@ -383,6 +422,7 @@ def handle_pass_window():
 
 
 @socketio.on("challenge_claim")
+@safe_handler
 def handle_challenge_claim():
     from flask import request as sock_request
     with state_lock:
@@ -402,9 +442,10 @@ def handle_challenge_claim():
 
 
 @socketio.on("declare_block")
+@safe_handler
 def handle_declare_block(data):
     from flask import request as sock_request
-    data = data or {}
+    data = data if isinstance(data, dict) else {}
     with state_lock:
         sess = sid_to_session.get(sock_request.sid)
         if not sess:
@@ -422,9 +463,10 @@ def handle_declare_block(data):
 
 
 @socketio.on("choose_loss_card")
+@safe_handler
 def handle_choose_loss_card(data):
     from flask import request as sock_request
-    data = data or {}
+    data = data if isinstance(data, dict) else {}
     with state_lock:
         sess = sid_to_session.get(sock_request.sid)
         if not sess:
@@ -442,9 +484,10 @@ def handle_choose_loss_card(data):
 
 
 @socketio.on("complete_exchange")
+@safe_handler
 def handle_complete_exchange(data):
     from flask import request as sock_request
-    data = data or {}
+    data = data if isinstance(data, dict) else {}
     with state_lock:
         sess = sid_to_session.get(sock_request.sid)
         if not sess:
@@ -461,9 +504,10 @@ def handle_complete_exchange(data):
 
 
 @socketio.on("inquisitor_choice")
+@safe_handler
 def handle_inquisitor_choice(data):
     from flask import request as sock_request
-    data = data or {}
+    data = data if isinstance(data, dict) else {}
     with state_lock:
         sess = sid_to_session.get(sock_request.sid)
         if not sess:
@@ -482,6 +526,7 @@ def handle_inquisitor_choice(data):
 
 
 @socketio.on("return_lobby")
+@safe_handler
 def handle_return_lobby():
     from flask import request as sock_request
     with state_lock:
@@ -500,6 +545,7 @@ def handle_return_lobby():
 
 
 @socketio.on("send_reaction")
+@safe_handler
 def handle_reaction(data):
     from flask import request as sock_request
     with state_lock:
@@ -510,7 +556,7 @@ def handle_reaction(data):
         room = rooms.get(code)
         if not room:
             return
-        emoji = str((data or {}).get("emoji", "👀"))[:4]
+        emoji = str((data if isinstance(data, dict) else {}).get("emoji", "👀"))[:4]
         p = room.players.get(sess["token"])
         sender = p.name if p else ""
     socketio.emit("floating_reaction", {"emoji": emoji, "sender": sender}, to=code)
