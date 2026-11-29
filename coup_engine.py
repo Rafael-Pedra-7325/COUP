@@ -409,12 +409,15 @@ class CoupRoom:
         if actor.coins >= 10 and action_type != "coup":
             return False, "Você tem 10+ moedas! É obrigatório executar um Golpe de Estado (Coup)."
 
-        target_token = self.token_from_pid(target_pid) if target_pid else None
+        self_convert = action_type == "convert" and target_pid == "self"
+        target_token = actor_token if self_convert else (self.token_from_pid(target_pid) if target_pid else None)
         target = self.players.get(target_token) if target_token else None
 
         needs_target = action_type in ("coup", "assassinate", "steal", "convert", "inquire", "disorder")
         if needs_target:
-            if not target or not target.alive or target_token == actor_token:
+            if self_convert and target and target.alive:
+                pass
+            elif not target or not target.alive or target_token == actor_token:
                 return False, "Escolha um alvo válido e vivo."
             if self._uses_factions() and not self._all_same_faction():
                 if action_type in ("coup", "assassinate", "steal") and target.faction == actor.faction:
@@ -441,7 +444,6 @@ class CoupRoom:
         if action_type == "convert":
             if not self._uses_factions():
                 return False, "Conversão disponível apenas no modo Reformation/Caos."
-            self_convert = target_token == actor_token or target_pid == "self"
             if self_convert:
                 if actor.coins < 1:
                     return False, "Converter sua facção custa 1 moeda."
@@ -733,13 +735,14 @@ class CoupRoom:
             return
 
         if act == "inquire":
-            drawn = []
-            if self.court_deck:
-                drawn.append(InfluenceCard(self.court_deck.pop()))
-            pool = actor.alive_cards + drawn
-            self.phase = "exchange_choice"
-            self.pending["exchange_pool"] = [c.role_id for c in pool]
-            self.pending["keep_count"] = len(actor.alive_cards)
+            if not target or not target.alive or not target.alive_cards:
+                self._advance_turn()
+                return
+            inspected_card = random.choice(target.alive_cards)
+            self.phase = "inquisitor_inspect"
+            self.pending["kind"] = "inquisitor_inspect"
+            self.pending["inspected_card_uid"] = inspected_card.uid
+            self.pending["inspected_role"] = inspected_card.role_id
             self._start_timer()
             return
 
@@ -834,11 +837,18 @@ class CoupRoom:
             return
 
         self.phase = "choose_loss"
+        resume_action = None
+        if next_action in ("resolve_action", "resolve_embezzle") and self.pending:
+            resume_action = {
+                key: self.pending.get(key)
+                for key in ("action", "actor", "target")
+            }
         self.pending = {
             "kind": "loss",
             "victim": victim_token,
             "reason": reason,
             "next_action": next_action,
+            "resume_action": resume_action,
         }
         self._start_timer()
 
@@ -863,15 +873,36 @@ class CoupRoom:
             return True, None
 
         next_act = self.pending.get("next_action", "advance")
-        if next_act == "resolve_action":
-            self.pending = {
-                "kind": "action",
-                "action": self.turn_token,
-            }
-            # Se veio de contestação de ação, re-executa efeito
-            self._advance_turn()
+        if next_act in ("resolve_action", "resolve_embezzle") and self.pending.get("resume_action"):
+            self.pending = self.pending["resume_action"]
+            self._resolve_action_effect()
         else:
             self._advance_turn()
+        return True, None
+
+    def resolve_inquisitor_inspection(self, player_token, force_exchange):
+        self.touch()
+        if self.phase != "inquisitor_inspect" or not self.pending:
+            return False, "Nenhuma inspeção do Inquisidor está pendente."
+        if player_token != self.pending.get("actor"):
+            return False, "Apenas o Inquisidor pode decidir sobre a carta inspecionada."
+
+        target = self.players.get(self.pending.get("target"))
+        inspected_uid = self.pending.get("inspected_card_uid")
+        inspected_card = next(
+            (card for card in target.alive_cards if card.uid == inspected_uid), None
+        ) if target else None
+
+        if force_exchange and target and inspected_card and self.court_deck:
+            old_role = inspected_card.role_id
+            inspected_card.role_id = self.court_deck.pop()
+            self.court_deck.append(old_role)
+            random.shuffle(self.court_deck)
+            self._log(f"⚖️ {self.players[player_token].name} forçou a troca de uma carta de {target.name}.")
+        else:
+            self._log(f"⚖️ {self.players[player_token].name} concluiu a inspeção sem trocar a carta.")
+
+        self._advance_turn()
         return True, None
 
     def complete_exchange(self, player_token, kept_role_ids):
@@ -913,7 +944,23 @@ class CoupRoom:
         if self.timer_remaining <= 0:
             self.timer_active = False
             if self.phase == "turn_action" and self.turn_token:
-                self.perform_action(self.turn_token, "income")
+                actor = self.players.get(self.turn_token)
+                if actor and actor.coins >= 10:
+                    targets = [
+                        token for token in self.alive_tokens()
+                        if token != self.turn_token
+                    ]
+                    if self._uses_factions() and not self._all_same_faction():
+                        targets = [
+                            token for token in targets
+                            if self.players[token].faction != actor.faction
+                        ]
+                    if targets:
+                        self.perform_action(self.turn_token, "coup", self.pid_of(targets[0]))
+                    else:
+                        self.perform_action(self.turn_token, "income")
+                else:
+                    self.perform_action(self.turn_token, "income")
                 return True
             if self.phase in ("challenge_action", "block_window", "challenge_block"):
                 if self.phase == "challenge_action":
@@ -932,6 +979,9 @@ class CoupRoom:
                 pool = self.pending.get("exchange_pool", [])
                 kc = self.pending.get("keep_count", 1)
                 self.complete_exchange(self.pending["actor"], pool[:kc])
+                return True
+            if self.phase == "inquisitor_inspect" and self.pending:
+                self.resolve_inquisitor_inspection(self.pending["actor"], False)
                 return True
         return False
 
@@ -973,7 +1023,10 @@ class CoupRoom:
         if self.pending:
             pending_public = {
                 k: v for k, v in self.pending.items()
-                if k not in ("passed", "passed_block", "passed_block_challenge")
+                if k not in (
+                    "passed", "passed_block", "passed_block_challenge",
+                    "resume_action", "inspected_card_uid",
+                )
             }
             if "actor" in pending_public:
                 pending_public["actor_id"] = self.pid_of(pending_public["actor"])
@@ -987,6 +1040,14 @@ class CoupRoom:
             if "blocker" in pending_public and pending_public["blocker"]:
                 pending_public["blocker_id"] = self.pid_of(pending_public["blocker"])
                 pending_public["blocker_name"] = self.players[pending_public["blocker"]].name if pending_public["blocker"] in self.players else ""
+
+            if viewer_token != self.pending.get("actor"):
+                pending_public.pop("exchange_pool", None)
+                pending_public.pop("inspected_role", None)
+
+            # Tokens autorizam reconexão e nunca devem sair no estado público.
+            for key in ("actor", "target", "victim", "blocker"):
+                pending_public.pop(key, None)
 
         return {
             "room_code": self.code,
