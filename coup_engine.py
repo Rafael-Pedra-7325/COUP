@@ -128,6 +128,10 @@ class CoupRoom:
         self.timer_remaining = 0
         self.timer_active = False
 
+        # Ritmo dos bots / jogadores em piloto automático
+        self._agent_sig = None
+        self._agent_ready_at = 0.0
+
     def touch(self):
         self.last_activity = time.time()
 
@@ -187,6 +191,78 @@ class CoupRoom:
         first = alive[0].faction
         return all(p.faction == first for p in alive)
 
+    @staticmethod
+    def _deck_copies(player_count):
+        # 3 cópias até 6 jogadores; 4 cópias em 7-8; 5 cópias em 9-10
+        return 3 if player_count <= 6 else (4 if player_count <= 8 else 5)
+
+    def _block_target_only(self):
+        """Extorsão, Assassinato e Desordem só podem ser bloqueados pelo alvo."""
+        return bool(self.pending) and self.pending.get("action") in ("steal", "assassinate", "disorder")
+
+    def _block_eligible_tokens(self):
+        if not self.pending:
+            return []
+        actor = self.pending.get("actor")
+        if self._block_target_only():
+            t = self.pending.get("target")
+            if t in self.players and self.players[t].alive and t != actor:
+                return [t]
+            return []
+        return [t for t in self.alive_tokens() if t != actor]
+
+    def _awaiting_tokens(self):
+        """Quem ainda precisa responder à janela atual (contestar / bloquear / passar)."""
+        if not self.pending:
+            return []
+        if self.phase == "challenge_action":
+            passed = self.pending.get("passed", set())
+            return [t for t in self.alive_tokens() if t != self.pending.get("actor") and t not in passed]
+        if self.phase == "block_window":
+            passed = self.pending.get("passed_block", set())
+            return [t for t in self._block_eligible_tokens() if t not in passed]
+        if self.phase == "challenge_block":
+            passed = self.pending.get("passed_block_challenge", set())
+            blocker = self.pending.get("blocker")
+            return [t for t in self.alive_tokens() if t != blocker and t not in passed]
+        return []
+
+    def _check_window_complete(self):
+        """Avança a partida quando ninguém mais precisa responder à janela atual."""
+        if self._awaiting_tokens():
+            return False
+        if self.phase == "challenge_action":
+            self._after_action_unchallenged()
+            return True
+        if self.phase == "block_window":
+            self._resolve_action_effect()
+            return True
+        if self.phase == "challenge_block":
+            blocker = self.pending.get("blocker")
+            name = self.players[blocker].name if blocker in self.players else "O jogador"
+            self._log(f"🛡️ Bloqueio de {name} aceito! Ação cancelada.")
+            self._advance_turn()
+            return True
+        return False
+
+    def _run_next(self, next_action):
+        if next_action == "continue_action":
+            self._after_action_unchallenged()
+        elif next_action in ("resolve_action", "resolve_embezzle"):
+            self._resolve_action_effect()
+        else:
+            self._advance_turn()
+
+    def _prune_disconnected(self, now, grace):
+        """Remove humanos que sumiram há mais de `grace` segundos."""
+        changed = False
+        for t in list(self.human_tokens()):
+            p = self.players.get(t)
+            if p and not p.connected and now - p.last_seen > grace and len(self.human_tokens()) > 1:
+                self.remove_player(t)
+                changed = True
+        return changed
+
     def add_player(self, name, sid, avatar=None, token=None, is_bot=False):
         self.touch()
         if token and token in self.players:
@@ -243,6 +319,8 @@ class CoupRoom:
         if token not in self.players:
             return False
         pending = self.pending or {}
+        was_turn = self.turn_token == token
+        removed_idx = self.player_order.index(token) if token in self.player_order else None
         was_pending_victim = pending.get("victim") == token
         was_pending_blocker = pending.get("blocker") == token
         p = self.players.pop(token)
@@ -253,52 +331,58 @@ class CoupRoom:
         if self.host_token == token:
             self.host_token = humans[0] if humans else None
 
-        if self.phase != "lobby":
+        if was_turn and removed_idx is not None and self.player_order:
+            # Âncora: o jogador anterior, para o próximo turno cair em quem vinha depois.
+            self.turn_token = self.player_order[(removed_idx - 1) % len(self.player_order)]
+
+        if self.phase not in ("lobby", "game_over"):
             alive = self.alive_tokens()
             if len(alive) <= 1:
                 self._finish_game(alive[0] if alive else None)
-            elif self.turn_token == token:
+            elif was_turn:
                 self._advance_turn()
             elif was_pending_victim:
                 next_action = pending.get("next_action", "advance")
                 resume_action = pending.get("resume_action")
-                if next_action in ("resolve_action", "resolve_embezzle") and resume_action:
+                if next_action in ("resolve_action", "resolve_embezzle", "continue_action") and resume_action:
                     self.pending = resume_action
-                    self._resolve_action_effect()
+                    self._run_next(next_action)
                 else:
                     self._advance_turn()
             elif was_pending_blocker and self.phase == "challenge_block":
                 self._log(f"🛡️ {p.name} saiu antes de concluir o bloqueio; a ação continua.")
                 self._resolve_action_effect()
-            elif self.phase == "challenge_action":
-                others = [t for t in self.alive_tokens() if t != self.pending.get("actor")]
-                if all(t in self.pending.get("passed", set()) for t in others):
-                    self._after_action_unchallenged()
-            elif self.phase == "block_window":
-                others = [t for t in self.alive_tokens() if t != self.pending.get("actor")]
-                if all(t in self.pending.get("passed_block", set()) for t in others):
-                    self._resolve_action_effect()
-            elif self.phase == "challenge_block":
-                blocker = self.pending.get("blocker")
-                others = [t for t in self.alive_tokens() if t != blocker]
-                if all(t in self.pending.get("passed_block_challenge", set()) for t in others):
-                    self._log(f"🛡️ Bloqueio de {self.players[blocker].name} aceito! Ação cancelada.")
-                    self._advance_turn()
+            elif self.phase in ("challenge_action", "block_window", "challenge_block"):
+                self._check_window_complete()
         return True
 
     def update_config(self, requester_token, data):
         if requester_token != self.host_token or self.phase != "lobby":
             return False, "Apenas o anfitrião pode alterar as configurações no Lobby."
 
-        mode = data.get("mode", self.config["mode"])
-        if mode in GAME_MODES:
-            self.config["mode"] = mode
+        data = data if isinstance(data, dict) else {}
+        prev_mode = self.config["mode"]
+        mode = data.get("mode", prev_mode)
+        if mode not in GAME_MODES:
+            mode = prev_mode
+        self.config["mode"] = mode
 
-        max_p = int(data.get("max_players", self.config["max_players"]))
+        try:
+            max_p = int(data.get("max_players", self.config["max_players"]))
+        except (TypeError, ValueError):
+            max_p = self.config["max_players"]
         self.config["max_players"] = max(2, min(10, max_p))
 
-        timer_s = int(data.get("timer_seconds", self.config["timer_seconds"]))
-        self.config["timer_seconds"] = 20 if mode == "relampago" else max(0, min(120, timer_s))
+        try:
+            timer_s = int(data.get("timer_seconds", self.config["timer_seconds"]))
+        except (TypeError, ValueError):
+            timer_s = self.config["timer_seconds"]
+        timer_s = max(0, min(120, timer_s))
+        if mode == "relampago":
+            timer_s = 20
+        elif prev_mode == "relampago" and timer_s == 20:
+            timer_s = 35  # saiu do Relâmpago: volta ao tempo padrão
+        self.config["timer_seconds"] = timer_s
 
         self.config["random_mutator"] = bool(data.get("random_mutator", self.config["random_mutator"]))
         mut_id = data.get("selected_mutator", self.config["selected_mutator"])
@@ -314,11 +398,13 @@ class CoupRoom:
         self.touch()
         return True, None
 
-    def _build_court_deck(self, player_count):
+    def _build_court_deck(self, player_count, min_cards=0):
         role_ids = self._available_role_ids()
 
-        # Escalonamento oficial para 2 a 10 jogadores (3 cópias até 6; 4 cópias em 7-8; 5 cópias em 9-10)
-        copies = 3 if player_count <= 6 else (4 if player_count <= 8 else 5)
+        # Escalonamento oficial para 2 a 10 jogadores; sobe o nº de cópias se faltarem cartas
+        copies = self._deck_copies(player_count)
+        while len(role_ids) * copies < min_cards:
+            copies += 1
         deck = []
         for r in role_ids:
             deck.extend([r] * copies)
@@ -328,6 +414,9 @@ class CoupRoom:
     def start_game(self, requester_token):
         if requester_token != self.host_token:
             return False, "Apenas o anfitrião pode iniciar a partida."
+        if self.phase not in ("lobby", "game_over"):
+            return False, "A partida já está em andamento."
+        self._prune_disconnected(time.time(), 30)
         if len(self.player_order) < self.MIN_PLAYERS:
             return False, "É necessário pelo menos 2 jogadores para iniciar."
 
@@ -346,26 +435,30 @@ class CoupRoom:
             # Mantém ordem embaralhada e inicia do primeiro da lista
             pass
 
-        self.court_deck = self._build_court_deck(len(self.player_order))
+        starting_cards = 1 if self.mutator["id"] == "sudden_death" else 2
+        # jogadores * cartas iniciais + 3 de folga para trocas
+        self.court_deck = self._build_court_deck(
+            len(self.player_order), min_cards=len(self.player_order) * starting_cards + 3
+        )
         self.treasury_reserve = 0
         self.logs = []
         self.winner_info = None
         self.pending = None
         self.turn_number = 0
-
-        starting_cards = 1 if self.mutator["id"] == "sudden_death" else 2
         starting_coins = 1 if (len(self.player_order) == 2 and self.config["mode"] == "duel_2p") else 2
 
         for idx, t in enumerate(self.player_order):
             p = self.players[t]
             p.coins = starting_coins
             p.cards = []
+            p.faction = "loyalist"
             for _ in range(starting_cards):
                 if self.court_deck:
                     p.cards.append(InfluenceCard(self.court_deck.pop()))
             if self._uses_factions():
                 p.faction = "loyalist" if idx % 2 == 0 else "reformist"
 
+        self._agent_sig = None
         self.phase = "turn_action"
         self.turn_token = self.player_order[0]
         self.turn_number = 1
@@ -499,8 +592,8 @@ class CoupRoom:
         if action_type == "embezzle":
             if not self._uses_factions():
                 return False, "Desvio do Tesouro disponível apenas no modo Reformation/Caos."
-            if actor.has_role("duke"):
-                return False, "Você não pode desviar o tesouro se possui o Duque!"
+            if self.treasury_reserve <= 0:
+                return False, "A Reserva do Tesouro está vazia."
             self.pending = {
                 "kind": "action",
                 "action": "embezzle",
@@ -584,18 +677,15 @@ class CoupRoom:
             if player_token == self.pending["actor"]:
                 return False, "Você não pode contestar a si mesmo."
             self.pending.setdefault("passed", set()).add(player_token)
-            others = [t for t in self.alive_tokens() if t != self.pending["actor"]]
-            if all(t in self.pending["passed"] for t in others):
-                self._after_action_unchallenged()
+            self._check_window_complete()
             return True, None
 
         if self.phase == "block_window":
             if player_token == self.pending["actor"]:
                 return False, "Você não pode bloquear sua própria ação."
-            self.pending.setdefault("passed_block", set()).add(player_token)
-            others = [t for t in self.alive_tokens() if t != self.pending["actor"]]
-            if all(t in self.pending["passed_block"] for t in others):
-                self._resolve_action_effect()
+            if player_token in self._block_eligible_tokens():
+                self.pending.setdefault("passed_block", set()).add(player_token)
+                self._check_window_complete()
             return True, None
 
         if self.phase == "challenge_block":
@@ -603,10 +693,7 @@ class CoupRoom:
             if player_token == blocker:
                 return False, "Você não pode contestar seu próprio bloqueio."
             self.pending.setdefault("passed_block_challenge", set()).add(player_token)
-            others = [t for t in self.alive_tokens() if t != blocker]
-            if all(t in self.pending["passed_block_challenge"] for t in others):
-                self._log(f"🛡️ Bloqueio de {self.players[blocker].name} aceito! Ação cancelada.")
-                self._advance_turn()
+            self._check_window_complete()
             return True, None
 
         return False, "Nenhuma janela de reação aberta."
@@ -628,8 +715,9 @@ class CoupRoom:
             if self.pending.get("action") == "embezzle":
                 has_duke = actor.has_role("duke")
                 if has_duke:
-                    self._log(f"⚡ {challenger.name} contestou o Desvio e {actor.name} TINHA Duque! Desvio falhou.")
-                    self._queue_loss(challenger_token, reason="lost_challenge", next_action="advance")
+                    # O ator mentiu (disse não ter Duque): perde influência e o desvio falha.
+                    self._log(f"⚡ {challenger.name} contestou o Desvio e {actor.name} TINHA Duque! Blefe exposto.")
+                    self._queue_loss(actor_token, reason="caught_bluff", next_action="advance")
                 else:
                     self._log(f"⚡ {challenger.name} contestou o Desvio, mas {actor.name} NÃO tinha Duque! {challenger.name} perde influência.")
                     self._queue_loss(challenger_token, reason="lost_challenge", next_action="resolve_embezzle")
@@ -647,7 +735,7 @@ class CoupRoom:
                 if self.mutator["id"] == "paranoia":
                     actor.coins += 1
                 self._log(f"🛡️ {actor.name} provou {ROLES[claim_role]['name']}! {challenger.name} perdeu a contestação.")
-                self._queue_loss(challenger_token, reason="lost_challenge", next_action="resolve_action")
+                self._queue_loss(challenger_token, reason="lost_challenge", next_action="continue_action")
             else:
                 # Ator mentiu: devolve custo de assassinato (se houver), ator perde vida e ação falha
                 if self.pending.get("action") == "assassinate":
@@ -705,9 +793,10 @@ class CoupRoom:
         if block_role not in allowed:
             return False, "Esse personagem não pode bloquear esta ação."
 
-        if self.phase == "challenge_action" and self.pending.get("action") == "assassinate":
-            if blocker_token != self.pending.get("target"):
-                return False, "Apenas o alvo do assassinato pode declarar Condessa."
+        if blocker_token not in self._block_eligible_tokens():
+            if self._block_target_only():
+                return False, "Apenas o alvo da ação pode bloqueá-la."
+            return False, "Você não pode bloquear esta ação."
 
         self.pending["blocker"] = blocker_token
         self.pending["block_role"] = block_role
@@ -721,6 +810,9 @@ class CoupRoom:
         if self.pending.get("blockable_by"):
             self.phase = "block_window"
             self.pending["passed_block"] = set()
+            if not self._block_eligible_tokens():
+                self._resolve_action_effect()
+                return
             self._start_timer()
         else:
             self._resolve_action_effect()
@@ -810,14 +902,17 @@ class CoupRoom:
             return
 
         if act == "disorder":
+            if not target or not target.alive:
+                self._advance_turn()
+                return
             drawn = []
             if self.court_deck:
                 drawn.append(InfluenceCard(self.court_deck.pop()))
-            if target and target.alive:
-                t_card = random.choice(target.alive_cards)
-                drawn.append(t_card)
-                target.cards.remove(t_card)
-            pool = actor.alive_cards + drawn
+            # A carta do alvo continua na mão dele até a troca terminar (ele nunca fica sem carta).
+            t_card = random.choice(target.alive_cards)
+            self.pending["disorder_card_uid"] = t_card.uid
+            self.pending["disorder_target"] = target.token
+            pool = actor.alive_cards + drawn + [t_card]
             self.phase = "exchange_choice"
             self.pending["exchange_pool"] = [c.role_id for c in pool]
             self.pending["keep_count"] = len(actor.alive_cards)
@@ -842,12 +937,7 @@ class CoupRoom:
     def _queue_loss(self, victim_token, reason, attacker_token=None, targeted_role=None, next_action="advance"):
         victim = self.players.get(victim_token)
         if not victim or not victim.alive:
-            if next_action == "advance":
-                self._advance_turn()
-            elif next_action == "resolve_action":
-                self._resolve_action_effect()
-            elif next_action == "resolve_embezzle":
-                self._resolve_action_effect()
+            self._run_next(next_action)
             return
 
         # Golpe Cirúrgico com acerto exato
@@ -874,21 +964,16 @@ class CoupRoom:
             if len(alive) <= 1:
                 self._finish_game(alive[0] if alive else None)
                 return
-            if next_action == "advance":
-                self._advance_turn()
-            elif next_action == "resolve_action":
-                self._resolve_action_effect()
-            elif next_action == "resolve_embezzle":
-                self._resolve_action_effect()
+            self._run_next(next_action)
             return
 
         self.phase = "choose_loss"
         resume_action = None
-        if next_action in ("resolve_action", "resolve_embezzle") and self.pending:
-            resume_action = {
-                key: self.pending.get(key)
-                for key in ("action", "actor", "target")
-            }
+        if next_action in ("resolve_action", "resolve_embezzle", "continue_action") and self.pending:
+            # Guarda a ação inteira (inclui blockable_by, claim_role etc.) para retomar depois.
+            resume_action = dict(self.pending)
+            for k in ("passed", "passed_block", "passed_block_challenge"):
+                resume_action.pop(k, None)
         self.pending = {
             "kind": "loss",
             "victim": victim_token,
@@ -919,9 +1004,9 @@ class CoupRoom:
             return True, None
 
         next_act = self.pending.get("next_action", "advance")
-        if next_act in ("resolve_action", "resolve_embezzle") and self.pending.get("resume_action"):
+        if next_act in ("resolve_action", "resolve_embezzle", "continue_action") and self.pending.get("resume_action"):
             self.pending = self.pending["resume_action"]
-            self._resolve_action_effect()
+            self._run_next(next_act)
         else:
             self._advance_turn()
         return True, None
@@ -977,9 +1062,20 @@ class CoupRoom:
         revealed_old = [c for c in actor.cards if c.revealed]
         actor.cards = revealed_old + kept_cards
 
+        # Desordem (Bobo da Corte): a carta do alvo é trocada por uma das cartas devolvidas.
+        d_token = self.pending.get("disorder_target")
+        d_uid = self.pending.get("disorder_card_uid")
+        d_target = self.players.get(d_token) if d_token else None
+        if d_target and temp_pool:
+            d_card = next((c for c in d_target.alive_cards if c.uid == d_uid), None)
+            if d_card:
+                d_card.role_id = temp_pool.pop(0)
+                self._log(f"🃏 {actor.name} trocou uma carta de {d_target.name} (Desordem).")
+
         self.court_deck.extend(temp_pool)
         random.shuffle(self.court_deck)
-        self._log(f"🎭 {actor.name} concluiu a troca de cartas.")
+        if not d_target:
+            self._log(f"🎭 {actor.name} concluiu a troca de cartas.")
         self._advance_turn()
         return True, None
 
@@ -987,76 +1083,345 @@ class CoupRoom:
         if not self.timer_active or self.timer_remaining <= 0:
             return False
         self.timer_remaining -= 1
-        if self.timer_remaining <= 0:
-            self.timer_active = False
-            if self.phase == "turn_action" and self.turn_token:
-                actor = self.players.get(self.turn_token)
-                if actor and actor.coins >= 10:
-                    targets = [
-                        token for token in self.alive_tokens()
-                        if token != self.turn_token
-                    ]
-                    if self._uses_factions() and not self._all_same_faction():
-                        targets = [
-                            token for token in targets
-                            if self.players[token].faction != actor.faction
-                        ]
-                    if targets:
-                        self.perform_action(self.turn_token, "coup", self.pid_of(targets[0]))
-                    else:
-                        self.perform_action(self.turn_token, "income")
-                else:
-                    self.perform_action(self.turn_token, "income")
-                return True
-            if self.phase in ("challenge_action", "block_window", "challenge_block"):
-                if self.phase == "challenge_action":
-                    self._after_action_unchallenged()
-                elif self.phase == "block_window":
-                    self._resolve_action_effect()
-                elif self.phase == "challenge_block":
-                    self._advance_turn()
-                return True
-            if self.phase == "choose_loss" and self.pending:
-                victim = self.players.get(self.pending.get("victim"))
-                if victim and victim.alive_cards:
-                    self.choose_loss_card(victim.token, victim.alive_cards[0].uid)
-                    return True
-            if self.phase == "exchange_choice" and self.pending:
-                pool = self.pending.get("exchange_pool", [])
-                kc = self.pending.get("keep_count", 1)
-                self.complete_exchange(self.pending["actor"], pool[:kc])
-                return True
-            if self.phase == "inquisitor_inspect" and self.pending:
-                self.resolve_inquisitor_inspection(self.pending["actor"], False)
-                return True
-        return False
+        if self.timer_remaining > 0:
+            return False
+        self.timer_active = False
+        self._handle_timeout()
+        return True
+
+    def _handle_timeout(self):
+        sig = (self.phase, self.turn_number, id(self.pending))
+        phase = self.phase
+
+        if phase == "turn_action" and self.turn_token:
+            actor = self.players.get(self.turn_token)
+            done = False
+            if actor and actor.coins >= 10:
+                targets = [t for t in self.alive_tokens() if t != self.turn_token]
+                if self._uses_factions() and not self._all_same_faction():
+                    targets = [t for t in targets if self.players[t].faction != actor.faction]
+                for t in targets:
+                    ok, _ = self.perform_action(self.turn_token, "coup", self.pid_of(t))
+                    if ok:
+                        done = True
+                        break
+            if not done and not (actor and actor.coins >= 10):
+                done, _ = self.perform_action(self.turn_token, "income")
+            if not done:
+                self._log("⏱️ Tempo esgotado: turno passado.")
+                self._advance_turn()
+            return
+
+        if phase in ("challenge_action", "block_window", "challenge_block"):
+            if phase == "challenge_action":
+                self._after_action_unchallenged()
+            elif phase == "block_window":
+                self._resolve_action_effect()
+            else:
+                blocker = self.pending.get("blocker") if self.pending else None
+                name = self.players[blocker].name if blocker in self.players else "O jogador"
+                self._log(f"🛡️ Bloqueio de {name} aceito! Ação cancelada.")
+                self._advance_turn()
+        elif phase == "choose_loss" and self.pending:
+            victim = self.players.get(self.pending.get("victim"))
+            if victim and victim.alive_cards:
+                self.choose_loss_card(victim.token, random.choice(victim.alive_cards).uid)
+        elif phase == "exchange_choice" and self.pending:
+            pool = self.pending.get("exchange_pool", [])
+            kc = self.pending.get("keep_count", 1)
+            self.complete_exchange(self.pending["actor"], pool[:kc])
+        elif phase == "inquisitor_inspect" and self.pending:
+            self.resolve_inquisitor_inspection(self.pending["actor"], False)
+
+        # Rede de segurança: se nada mudou, nunca deixa a mesa travada.
+        if self.phase not in ("game_over", "lobby") and sig == (self.phase, self.turn_number, id(self.pending)):
+            self._log("⏱️ Tempo esgotado: turno passado.")
+            self._advance_turn()
 
     def maintenance(self, now=None):
         now = now or time.time()
         humans = [self.players[t] for t in self.human_tokens()]
         if not humans:
             return False
+        changed = False
         host = self.players.get(self.host_token)
         if host and not host.connected and now - host.last_seen > self.HOST_GRACE_SECONDS:
             new_host = next((p for p in humans if p.connected), None)
             if new_host:
                 self.host_token = new_host.token
+                changed = True
+        # No lobby, quem fechou a aba e não voltou em 60s sai da mesa.
+        if self.phase == "lobby" and self._prune_disconnected(now, 60):
+            changed = True
+        return changed
+
+    # ------------------------------------------------------------------
+    # Bots e jogadores desconectados em piloto automático
+    # ------------------------------------------------------------------
+    AUTOPILOT_AFTER = 12  # segundos desconectado até um humano virar piloto automático
+
+    def _is_agent(self, token, now):
+        p = self.players.get(token)
+        if not p:
+            return False
+        if p.is_bot:
+            return True
+        return (not p.connected) and (now - p.last_seen > self.AUTOPILOT_AFTER)
+
+    def _revealed_count(self, role_id):
+        return sum(1 for p in self.players.values() for c in p.cards if c.revealed and c.role_id == role_id)
+
+    def _copies_in_game(self):
+        return self._deck_copies(len(self.player_order))
+
+    def _agent_certain_bluff(self, agent, role_id):
+        """Com informação pública + própria mão: todas as cópias do personagem já estão à vista?"""
+        mine = sum(1 for c in agent.alive_cards if c.role_id == role_id)
+        return self._revealed_count(role_id) + mine >= self._copies_in_game()
+
+    def _agent_pick_target(self, actor, hostile=True):
+        cands = [self.players[t] for t in self.alive_tokens() if t != actor.token]
+        if hostile and self._uses_factions() and not self._all_same_faction():
+            enemies = [p for p in cands if p.faction != actor.faction]
+            cands = enemies or cands
+        if not cands:
+            return None
+        # Prefere quem está mais forte (moedas e cartas), com um pouco de aleatoriedade.
+        cands.sort(key=lambda p: (p.coins + 3 * len(p.alive_cards)) + random.random() * 3, reverse=True)
+        return cands[0]
+
+    def _agent_turn(self, token):
+        actor = self.players[token]
+        avail = set(self._available_role_ids())
+        coup_cost = self._coup_cost()
+        ass_cost = self._assassinate_cost()
+
+        if actor.coins >= 10 or (actor.coins >= coup_cost and random.random() < 0.55):
+            tgt = self._agent_pick_target(actor)
+            if tgt:
+                guess = None
+                if self._uses_targeted_coup() and tgt.cards:
+                    revealed = {c.role_id for c in tgt.cards if c.revealed}
+                    options = [r for r in self._available_role_ids() if r not in revealed]
+                    if options and random.random() < 0.5:
+                        guess = random.choice(options)
+                ok, _ = self.perform_action(token, "coup", tgt.pid, guess)
+                if not ok and guess:
+                    ok, _ = self.perform_action(token, "coup", tgt.pid)
+                if ok:
+                    return True
+
+        def w(role_id, base):
+            if role_id not in avail:
+                return 0
+            return base * (3.0 if actor.has_role(role_id) else 0.55)
+
+        choices = [("income", 1.0), ("foreign_aid", 1.3 if not (avail & {"duke", "bureaucrat", "speculator"}) else 0.9)]
+        choices.append(("tax", w("duke", 2.0)))
+        if actor.coins >= ass_cost:
+            choices.append(("assassinate", w("assassin", 2.0)))
+        if any(p.coins >= 2 for p in self.players.values() if p.token != token and p.alive):
+            choices.append(("steal", w("captain", 1.8)))
+        choices.append(("exchange", w("ambassador", 1.0)))
+        choices.append(("inquire", w("inquisitor", 1.0)))
+        choices.append(("cooperate", w("bureaucrat", 1.0)))
+        choices.append(("gamble", w("speculator", 1.2) if actor.coins >= 1 else 0))
+        choices.append(("disorder", w("jester", 0.8)))
+        choices.append(("share", w("socialist", 1.0)))
+        if self._uses_factions():
+            if self.treasury_reserve >= 3:
+                choices.append(("embezzle", 1.2 if not actor.has_role("duke") else 0.2))
+        choices = [(a, wt) for a, wt in choices if wt > 0]
+
+        for _ in range(6):
+            total = sum(wt for _, wt in choices)
+            r = random.random() * total
+            acc = 0
+            pick = choices[0][0]
+            for a, wt in choices:
+                acc += wt
+                if r <= acc:
+                    pick = a
+                    break
+            target_pid = None
+            if pick in ("assassinate", "steal", "inquire", "disorder", "cooperate"):
+                tgt = self._agent_pick_target(actor, hostile=pick in ("assassinate", "steal"))
+                if pick == "steal":
+                    rich = [self.players[t] for t in self.alive_tokens() if t != token and self.players[t].coins >= 2]
+                    if self._uses_factions() and not self._all_same_faction():
+                        rich = [p for p in rich if p.faction != actor.faction] or rich
+                    tgt = random.choice(rich) if rich else tgt
+                if not tgt:
+                    continue
+                target_pid = tgt.pid
+            ok, _ = self.perform_action(token, pick, target_pid)
+            if ok:
                 return True
+            choices = [(a, wt) for a, wt in choices if a != pick] or [("income", 1.0)]
+        ok, _ = self.perform_action(token, "income")
+        return ok
+
+    def _agent_react(self, token):
+        """Decide (contestar / bloquear / passar) para UM agente que ainda precisa responder."""
+        agent = self.players[token]
+        pend = self.pending
+        phase = self.phase
+
+        if phase == "challenge_action":
+            claim = pend.get("claim_role")
+            if pend.get("action") == "embezzle":
+                if self._revealed_count("duke") >= self._copies_in_game():
+                    return self.challenge_claim(token)[0]
+                return self.pass_window(token)[0] if random.random() < 0.9 else self.challenge_claim(token)[0]
+            if claim:
+                if self._agent_certain_bluff(agent, claim):
+                    return self.challenge_claim(token)[0]
+                # Quando a ação ameaça o próprio agente, contesta mais.
+                at_risk = pend.get("target") == token and pend.get("action") in ("assassinate", "steal", "disorder")
+                p = 0.22 if at_risk else 0.08
+                if agent.coins >= 7 and pend.get("action") == "tax":
+                    p = 0.15
+                if random.random() < p:
+                    return self.challenge_claim(token)[0]
+            # Bloqueio direto (alvo de Assassinar/Extorquir/Desordem)
+            if pend.get("blockable_by") and token in self._block_eligible_tokens():
+                role = self._agent_pick_block_role(agent, pend, bluff_ok=False)
+                if role:
+                    return self.declare_block(token, role)[0]
+            return self.pass_window(token)[0]
+
+        if phase == "block_window":
+            role = self._agent_pick_block_role(agent, pend, bluff_ok=True)
+            if role:
+                return self.declare_block(token, role)[0]
+            return self.pass_window(token)[0]
+
+        if phase == "challenge_block":
+            role = pend.get("block_role")
+            if role and self._agent_certain_bluff(agent, role):
+                return self.challenge_claim(token)[0]
+            p = 0.25 if pend.get("actor") == token else 0.07
+            if random.random() < p:
+                return self.challenge_claim(token)[0]
+            return self.pass_window(token)[0]
         return False
+
+    def _agent_pick_block_role(self, agent, pend, bluff_ok=True):
+        roles = [r for r in pend.get("blockable_by", [])]
+        if not roles or agent.token not in self._block_eligible_tokens():
+            return None
+        owned = [r for r in roles if agent.has_role(r)]
+        if owned:
+            return random.choice(owned)
+        if not bluff_ok:
+            return None
+        usable = [r for r in roles if not self._agent_certain_bluff(agent, r)]
+        if not usable:
+            return None
+        action = pend.get("action")
+        danger = pend.get("target") == agent.token
+        if action == "assassinate" and danger:
+            p = 0.45 if len(agent.alive_cards) == 1 else 0.15
+        elif action in ("steal", "disorder") and danger:
+            p = 0.12
+        elif action == "foreign_aid":
+            p = 0.08
+        else:
+            p = 0.0
+        return random.choice(usable) if random.random() < p else None
+
+    def agent_step(self, now=None):
+        """Faz no máximo UMA jogada de bot/piloto automático por chamada, com ritmo humano."""
+        now = now or time.time()
+        if self.phase in ("lobby", "game_over"):
+            return False
+
+        agent_tokens = [t for t in self.player_order if self._is_agent(t, now)]
+        if not agent_tokens:
+            return False
+
+        passed_sizes = 0
+        if self.pending:
+            passed_sizes = sum(len(self.pending.get(k, ())) for k in ("passed", "passed_block", "passed_block_challenge"))
+        sig = (self.phase, self.turn_number, self.logs[0]["id"] if self.logs else None, passed_sizes)
+        if sig != self._agent_sig:
+            self._agent_sig = sig
+            self._agent_ready_at = now + random.uniform(1.1, 2.4)
+            return False
+        if now < self._agent_ready_at:
+            return False
+
+        actor_token = None
+        phase = self.phase
+        if phase == "turn_action":
+            if self.turn_token in agent_tokens:
+                actor_token = self.turn_token
+        elif phase in ("challenge_action", "block_window", "challenge_block"):
+            waiting = [t for t in self._awaiting_tokens() if t in agent_tokens]
+            if waiting:
+                actor_token = random.choice(waiting)
+        elif phase == "choose_loss" and self.pending:
+            if self.pending.get("victim") in agent_tokens:
+                actor_token = self.pending["victim"]
+        elif phase in ("exchange_choice", "inquisitor_inspect") and self.pending:
+            if self.pending.get("actor") in agent_tokens:
+                actor_token = self.pending["actor"]
+        if not actor_token:
+            return False
+
+        ok = False
+        try:
+            if phase == "turn_action":
+                ok = self._agent_turn(actor_token)
+            elif phase in ("challenge_action", "block_window", "challenge_block"):
+                ok = self._agent_react(actor_token)
+            elif phase == "choose_loss":
+                v = self.players[actor_token]
+                # Revela a carta de menor valor estratégico: aleatória entre as vivas.
+                ok = self.choose_loss_card(actor_token, random.choice(v.alive_cards).uid)[0]
+            elif phase == "exchange_choice":
+                pool = list(self.pending["exchange_pool"])
+                kc = self.pending["keep_count"]
+                random.shuffle(pool)
+                # Prefere manter personagens distintos.
+                keep = []
+                for r in pool:
+                    if r not in keep and len(keep) < kc:
+                        keep.append(r)
+                for r in pool:
+                    if len(keep) >= kc:
+                        break
+                    if keep.count(r) < pool.count(r):
+                        keep.append(r)
+                ok = self.complete_exchange(actor_token, keep[:kc])[0]
+            elif phase == "inquisitor_inspect":
+                ok = self.resolve_inquisitor_inspection(actor_token, random.random() < 0.5)[0]
+        except Exception:
+            ok = False
+        if not ok:
+            # Nunca deixa o agente travar a mesa: empurra um "passar" ou deixa o timer agir.
+            if phase in ("challenge_action", "block_window", "challenge_block"):
+                self.pass_window(actor_token)
+        self._agent_sig = None
+        return True
 
     def reset_to_lobby(self, requester_token):
         if requester_token != self.host_token:
             return False, "Apenas o anfitrião pode voltar ao Lobby."
         self.phase = "lobby"
         self.timer_active = False
+        self.timer_remaining = 0
         self.pending = None
         self.winner_info = None
+        self.turn_token = None
+        self._agent_sig = None
+        self._prune_disconnected(time.time(), 5)
         return True, None
 
     def get_state_for_player(self, viewer_token):
         viewer = self.players.get(viewer_token)
         players_public = [
-            p.to_public(
+            self.players[t].to_public(
                 is_host=(t == self.host_token),
                 is_turn=(t == self.turn_token and self.phase != "game_over"),
             )
@@ -1092,8 +1457,12 @@ class CoupRoom:
                 pending_public.pop("inspected_role", None)
 
             # Tokens autorizam reconexão e nunca devem sair no estado público.
-            for key in ("actor", "target", "victim", "blocker"):
+            for key in ("actor", "target", "victim", "blocker", "disorder_target", "disorder_card_uid"):
                 pending_public.pop(key, None)
+
+            awaiting = self._awaiting_tokens()
+            pending_public["waiting_on"] = [self.players[t].name for t in awaiting if t in self.players]
+            pending_public["block_target_only"] = self._block_target_only()
 
         return {
             "room_code": self.code,
@@ -1128,5 +1497,14 @@ class CoupRoom:
                 "cards": my_cards,
                 "is_host": (viewer_token == self.host_token),
                 "is_turn": (viewer_token == self.turn_token and self.phase != "game_over"),
+                # Ainda preciso responder à janela atual (contestar / bloquear / passar)?
+                "can_react": bool(viewer and viewer.alive and viewer_token in self._awaiting_tokens()),
+                # Posso declarar um bloqueio agora?
+                "can_block": bool(
+                    viewer and viewer.alive and self.pending
+                    and self.phase in ("block_window", "challenge_action")
+                    and viewer_token in self._block_eligible_tokens()
+                    and viewer_token in self._awaiting_tokens()
+                ),
             },
         }
