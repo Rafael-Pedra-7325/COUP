@@ -21,8 +21,14 @@ app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 
-_origins = os.environ.get("ALLOWED_ORIGINS", "*").strip()
-ALLOWED_ORIGINS = "*" if _origins == "*" else [o.strip() for o in _origins.split(",") if o.strip()]
+_origins = os.environ.get("ALLOWED_ORIGINS", "").strip()
+if not _origins:
+    # Flask-SocketIO applies its same-origin policy when this is None.
+    ALLOWED_ORIGINS = None
+elif _origins == "*":
+    ALLOWED_ORIGINS = "*"
+else:
+    ALLOWED_ORIGINS = [o.strip() for o in _origins.split(",") if o.strip()]
 
 socketio = SocketIO(
     app,
@@ -170,13 +176,13 @@ def handle_connect():
 @socketio.on("create_room")
 def handle_create_room(data):
     ensure_timer_started()
+    from flask import request as sock_request
     data = data or {}
     name = (data.get("name") or "Comandante").strip()
     avatar = data.get("avatar") or "🕶️"
     token = data.get("token")
-    detach_current_sid_from_other_room(request.sid)
+    detach_current_sid_from_other_room(sock_request.sid)
 
-    from flask import request as sock_request
     with state_lock:
         code = generate_room_code(rooms.keys())
         host = CoupPlayer(name=name, sid=sock_request.sid, avatar=avatar, token=token)
@@ -442,6 +448,27 @@ def handle_complete_exchange(data):
         if not room:
             return
         ok, err = room.complete_exchange(sess["token"], data.get("kept_role_ids", []))
+    if not ok:
+        emit("error_msg", {"message": err})
+        return
+    broadcast_room_state(code)
+
+
+@socketio.on("inquisitor_choice")
+def handle_inquisitor_choice(data):
+    from flask import request as sock_request
+    data = data or {}
+    with state_lock:
+        sess = sid_to_session.get(sock_request.sid)
+        if not sess:
+            return
+        code = sess["room_code"]
+        room = rooms.get(code)
+        if not room:
+            return
+        ok, err = room.resolve_inquisitor_inspection(
+            sess["token"], bool(data.get("force_exchange", False))
+        )
     if not ok:
         emit("error_msg", {"message": err})
         return
