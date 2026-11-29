@@ -160,6 +160,17 @@ class CoupRoom:
     def _uses_targeted_coup(self):
         return self.config["mode"] in ("targeted_coup", "total_chaos")
 
+    def _available_role_ids(self):
+        mode = self.config["mode"]
+        role_ids = list(dict.fromkeys(r for r in self.config["active_roles"] if r in ROLES))
+        if mode in ("inquisition", "total_chaos"):
+            role_ids = [r for r in role_ids if r != "ambassador"]
+            if "inquisitor" not in role_ids:
+                role_ids.append("inquisitor")
+        elif mode == "promo_chaos":
+            role_ids = list(dict.fromkeys(role_ids + ["bureaucrat", "speculator", "jester", "socialist"]))
+        return role_ids
+
     def _coup_cost(self):
         return 8 if self.mutator["id"] == "inflation" else 7
 
@@ -188,6 +199,9 @@ class CoupRoom:
             if avatar in AVATARS:
                 p.avatar = avatar
             return p, True, None
+
+        if self.phase != "lobby":
+            return None, False, "A partida já começou. Aguarde a próxima rodada para entrar."
 
         if len(self.player_order) >= self.config["max_players"]:
             return None, False, f"Sala cheia (máximo {self.config['max_players']} jogadores)."
@@ -228,6 +242,9 @@ class CoupRoom:
     def remove_player(self, token):
         if token not in self.players:
             return False
+        pending = self.pending or {}
+        was_pending_victim = pending.get("victim") == token
+        was_pending_blocker = pending.get("blocker") == token
         p = self.players.pop(token)
         if token in self.player_order:
             self.player_order.remove(token)
@@ -242,6 +259,31 @@ class CoupRoom:
                 self._finish_game(alive[0] if alive else None)
             elif self.turn_token == token:
                 self._advance_turn()
+            elif was_pending_victim:
+                next_action = pending.get("next_action", "advance")
+                resume_action = pending.get("resume_action")
+                if next_action in ("resolve_action", "resolve_embezzle") and resume_action:
+                    self.pending = resume_action
+                    self._resolve_action_effect()
+                else:
+                    self._advance_turn()
+            elif was_pending_blocker and self.phase == "challenge_block":
+                self._log(f"🛡️ {p.name} saiu antes de concluir o bloqueio; a ação continua.")
+                self._resolve_action_effect()
+            elif self.phase == "challenge_action":
+                others = [t for t in self.alive_tokens() if t != self.pending.get("actor")]
+                if all(t in self.pending.get("passed", set()) for t in others):
+                    self._after_action_unchallenged()
+            elif self.phase == "block_window":
+                others = [t for t in self.alive_tokens() if t != self.pending.get("actor")]
+                if all(t in self.pending.get("passed_block", set()) for t in others):
+                    self._resolve_action_effect()
+            elif self.phase == "challenge_block":
+                blocker = self.pending.get("blocker")
+                others = [t for t in self.alive_tokens() if t != blocker]
+                if all(t in self.pending.get("passed_block_challenge", set()) for t in others):
+                    self._log(f"🛡️ Bloqueio de {self.players[blocker].name} aceito! Ação cancelada.")
+                    self._advance_turn()
         return True
 
     def update_config(self, requester_token, data):
@@ -265,23 +307,15 @@ class CoupRoom:
 
         roles = data.get("active_roles")
         if isinstance(roles, list) and len(roles) >= 3:
-            valid = [r for r in roles if r in ROLES]
-            if valid:
+            valid = list(dict.fromkeys(r for r in roles if r in ROLES))
+            if len(valid) >= 3:
                 self.config["active_roles"] = valid
 
         self.touch()
         return True, None
 
     def _build_court_deck(self, player_count):
-        mode = self.config["mode"]
-        if mode in ("inquisition", "total_chaos"):
-            role_ids = [r for r in self.config["active_roles"] if r != "ambassador"]
-            if "inquisitor" not in role_ids:
-                role_ids.append("inquisitor")
-        elif mode == "promo_chaos":
-            role_ids = list(dict.fromkeys(self.config["active_roles"] + ["bureaucrat", "speculator", "jester", "socialist"]))
-        else:
-            role_ids = list(self.config["active_roles"])
+        role_ids = self._available_role_ids()
 
         # Escalonamento oficial para 2 a 10 jogadores (3 cópias até 6; 4 cópias em 7-8; 5 cópias em 9-10)
         copies = 3 if player_count <= 6 else (4 if player_count <= 8 else 5)
@@ -413,7 +447,7 @@ class CoupRoom:
         target_token = actor_token if self_convert else (self.token_from_pid(target_pid) if target_pid else None)
         target = self.players.get(target_token) if target_token else None
 
-        needs_target = action_type in ("coup", "assassinate", "steal", "convert", "inquire", "disorder")
+        needs_target = action_type in ("coup", "assassinate", "steal", "convert", "inquire", "disorder", "cooperate")
         if needs_target:
             if self_convert and target and target.alive:
                 pass
@@ -435,7 +469,7 @@ class CoupRoom:
             if actor.coins < coup_cost:
                 return False, f"Golpe de Estado custa {coup_cost} moedas."
             actor.coins -= coup_cost
-            req_role = guessed_role if (self._uses_targeted_coup() and guessed_role in ROLES) else None
+            req_role = guessed_role if (self._uses_targeted_coup() and guessed_role in self._available_role_ids()) else None
             self._log(f"💥 {actor.name} aplicou Golpe de Estado em {target.name}!" + (f" (Alvo declarado: {ROLES[req_role]['name']})" if req_role else ""))
             self._queue_loss(target_token, reason="coup", attacker_token=actor_token, targeted_role=req_role)
             return True, None
@@ -483,13 +517,17 @@ class CoupRoom:
 
         # 5. Ajuda Externa (Foreign Aid) - não contestável, bloqueável por Duque/Burocrata/Especulador
         if action_type == "foreign_aid":
+            block_roles = [
+                role for role in ("duke", "bureaucrat", "speculator")
+                if role in self._available_role_ids()
+            ]
             self.pending = {
                 "kind": "action",
                 "action": "foreign_aid",
                 "actor": actor_token,
                 "target": None,
                 "claim_role": None,
-                "blockable_by": ["duke", "bureaucrat", "speculator"],
+                "blockable_by": block_roles,
             }
             self.phase = "block_window"
             self._log(f"🤝 {actor.name} pediu Ajuda Externa (+{self._foreign_aid_amount()} moedas). Alguém bloqueia?")
@@ -512,6 +550,9 @@ class CoupRoom:
             return False, "Ação desconhecida."
 
         claim_role, block_roles = role_map[action_type]
+        if claim_role not in self._available_role_ids():
+            return False, f"A ação {ROLES[claim_role]['name']} não está disponível neste modo."
+        block_roles = [role for role in block_roles if role in self._available_role_ids()]
         if action_type == "assassinate":
             cost = self._assassinate_cost()
             if actor.coins < cost:
@@ -611,6 +652,11 @@ class CoupRoom:
                 # Ator mentiu: devolve custo de assassinato (se houver), ator perde vida e ação falha
                 if self.pending.get("action") == "assassinate":
                     actor.coins += self.pending.get("cost_paid", 3)
+                if self.pending.get("action") == "gamble":
+                    transferred = actor.coins
+                    actor.coins = 0
+                    challenger.coins += transferred
+                    self._log(f"📈 {challenger.name} confiscou {transferred} moeda(s) de {actor.name} após o blefe do Especulador.")
                 if self.mutator["id"] == "paranoia":
                     challenger.coins += 1
                 self._log(f"💥 Blefe exposto! {actor.name} não tinha {ROLES[claim_role]['name']} e perde uma influência.")
@@ -1063,6 +1109,7 @@ class CoupRoom:
             "treasury_reserve": self.treasury_reserve,
             "uses_factions": self._uses_factions(),
             "uses_targeted_coup": self._uses_targeted_coup(),
+            "available_roles": self._available_role_ids(),
             "coup_cost": self._coup_cost(),
             "assassinate_cost": self._assassinate_cost(),
             "foreign_aid_amount": self._foreign_aid_amount(),
