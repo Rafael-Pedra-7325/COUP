@@ -185,6 +185,7 @@
   $("btn-close-rules").onclick = () => $("modal-rules").classList.add("hidden");
   $("btn-add-bot").onclick = () => socket.emit("add_bot");
 
+  $("btn-sound").textContent = soundEnabled ? "🔊" : "🔇";
   $("btn-sound").onclick = () => {
     soundEnabled = !soundEnabled;
     localStorage.setItem("coup_sound", soundEnabled ? "on" : "off");
@@ -214,8 +215,16 @@
     btn.onclick = () => socket.emit("send_reaction", { emoji: btn.dataset.emoji });
   });
 
+  let lastPhaseKey = null;
+
   function renderState() {
     if (!state) return;
+    const phaseKey = `${state.phase}|${state.turn_number}`;
+    if (phaseKey !== lastPhaseKey) {
+      lastPhaseKey = phaseKey;
+      pendingActionChoice = null;
+      selectedKeepRoles = [];
+    }
     $("header-room-code").textContent = state.room_code;
     if (state.phase === "lobby") {
       showView("view-lobby");
@@ -243,7 +252,7 @@
         <div class="player-tile-left">
           <span style="font-size:1.3rem">${escapeHtml(p.avatar)}</span>
           <div>
-            <div class="player-tile-name">${escapeHtml(p.name)} ${p.id === state.me.id ? "(Você)" : ""}</div>
+            <div class="player-tile-name">${escapeHtml(p.name)} ${p.id === state.me.id ? "(Você)" : ""}${!p.is_bot && !p.connected ? " 📴" : ""}</div>
             ${p.is_host ? '<div class="host-crown">👑 Anfitrião</div>' : ""}
           </div>
         </div>
@@ -299,12 +308,20 @@
         + (p.is_turn ? " is-judge" : "")
         + (!p.alive ? " offline" : "")
         + (p.id === state.me.id ? " is-me" : "");
+      const lost = (p.cards || [])
+        .filter((c) => c.revealed)
+        .map((c) => `<span title="${escapeHtml(c.name)}">${escapeHtml(c.icon)}</span>`)
+        .join("");
+      const lostBadge = lost ? `<span class="status-badge-sm" title="Influências reveladas">☠️ ${lost}</span>` : "";
+      const offBadge = !p.is_bot && !p.connected ? `<span class="status-badge-sm" title="Desconectado">📴</span>` : "";
       pill.innerHTML = `
         <span>${escapeHtml(p.avatar)}</span>
         <strong>${escapeHtml(p.name)}</strong>
         <span class="score-num">💰 ${p.coins}</span>
         <span class="status-badge-sm">🂠 ${p.alive_count}</span>
+        ${lostBadge}
         ${facBadge}
+        ${offBadge}
       `;
       strip.appendChild(pill);
     });
@@ -331,6 +348,46 @@
     renderMyCards();
   }
 
+  const ACTION_NAMES = {
+    foreign_aid: "Ajuda Externa", tax: "Taxar", assassinate: "Assassinar", steal: "Extorquir",
+    exchange: "Trocar Cartas", inquire: "Inquirir", cooperate: "Cooperação", gamble: "Especular",
+    disorder: "Desordem", share: "Partilhar", embezzle: "Desviar o Tesouro",
+  };
+
+  function describePending() {
+    const p = state.pending;
+    if (!p) return "";
+    if (p.action === "embezzle") return `${p.actor_name} tenta Desviar o Tesouro (alega NÃO ter Duque)`;
+    if (p.action === "foreign_aid") return `${p.actor_name} pede Ajuda Externa`;
+    const role = p.claim_role ? metaData?.roles?.[p.claim_role] : null;
+    const tgt = p.target_name ? ` em ${p.target_name}` : "";
+    const who = role ? `${role.icon} ${role.name}` : "";
+    return `${p.actor_name} declara ${who} → ${ACTION_NAMES[p.action] || p.action}${tgt}`;
+  }
+
+  function waitingText() {
+    const w = state.pending?.waiting_on || [];
+    return w.length ? `Aguardando: ${w.join(", ")}` : "";
+  }
+
+  function addButton(box, label, cls, onClick, extra = {}) {
+    const btn = document.createElement("button");
+    btn.className = `btn ${cls} full-width`;
+    btn.style.marginBottom = "8px";
+    btn.textContent = label;
+    if (extra.disabled) btn.disabled = true;
+    btn.onclick = onClick;
+    box.appendChild(btn);
+    return btn;
+  }
+
+  function addHint(box, text) {
+    const p = document.createElement("p");
+    p.className = "hint-text";
+    p.textContent = text;
+    box.appendChild(p);
+  }
+
   function renderActionPanel() {
     const box = $("action-controls");
     const title = $("action-panel-title");
@@ -339,6 +396,15 @@
 
     const turnPlayer = state.players.find((p) => p.id === state.turn_id);
     const turnName = turnPlayer ? `${turnPlayer.avatar} ${turnPlayer.name}` : "---";
+    const roles = metaData?.roles || {};
+    const has = (r) => (state.available_roles || []).includes(r);
+
+    if (!state.me.alive && state.phase !== "game_over") {
+      title.textContent = "VOCÊ FOI ELIMINADO";
+      status.textContent = "Acompanhe a partida como espectador.";
+      addHint(box, "Você perdeu todas as influências. Continue acompanhando o log da conspiração.");
+      return;
+    }
 
     if (state.phase === "turn_action") {
       title.textContent = state.me.is_turn ? "SUA VEZ DE AGIR" : `TURNO DE ${turnPlayer?.name || ""}`;
@@ -346,53 +412,68 @@
         ? (state.me.coins >= 10 ? "⚠️ 10+ moedas! Golpe de Estado obrigatório." : "Escolha uma ação ou blefe.")
         : `⏳ Aguardando ${turnName} escolher uma ação...`;
 
-      if (!state.me.is_turn || !state.me.alive) {
-        box.innerHTML = `<p class="hint-text">Aguardando o movimento de ${escapeHtml(turnName)}...</p>`;
+      if (!state.me.is_turn) {
+        addHint(box, `Aguardando o movimento de ${turnName}...`);
         return;
       }
 
-      if (pendingActionChoice) {
+      // Passo 1: escolher o alvo
+      if (pendingActionChoice && pendingActionChoice.step === "target") {
         const targets = state.players.filter((p) => p.alive && p.id !== state.me.id);
-        box.innerHTML = `<p style="margin-bottom:10px;font-weight:700;">Escolha o alvo:</p>`;
+        const lbl = document.createElement("p");
+        lbl.style.cssText = "margin-bottom:10px;font-weight:700;";
+        lbl.textContent = "Escolha o alvo:";
+        box.appendChild(lbl);
         targets.forEach((t) => {
-          const btn = document.createElement("button");
-          btn.className = "btn btn-sm btn-outline full-width";
-          btn.style.marginBottom = "8px";
-          btn.textContent = `${t.avatar} ${t.name} (💰 ${t.coins} | 🂠 ${t.alive_count})`;
-          btn.onclick = () => {
-            socket.emit("perform_action", {
-              action_type: pendingActionChoice.action_type,
-              target_pid: t.id,
-              guessed_role: pendingActionChoice.guessed_role || null,
-            });
+          const factionTag = state.uses_factions ? (t.faction === "loyalist" ? "🔵 " : "🔴 ") : "";
+          addButton(box, `${factionTag}${t.avatar} ${t.name} (💰 ${t.coins} | 🂠 ${t.alive_count})`, "btn-sm btn-outline", () => {
+            const choice = pendingActionChoice;
+            if (choice.action_type === "coup" && state.uses_targeted_coup) {
+              pendingActionChoice = { ...choice, step: "role", target_pid: t.id, target_name: t.name };
+              renderActionPanel();
+              return;
+            }
+            socket.emit("perform_action", { action_type: choice.action_type, target_pid: t.id });
             pendingActionChoice = null;
-          };
-          box.appendChild(btn);
+          });
         });
-
         if (pendingActionChoice.action_type === "convert") {
-          const selfBtn = document.createElement("button");
-          selfBtn.className = "btn btn-sm btn-cyan full-width";
-          selfBtn.style.marginBottom = "8px";
-          selfBtn.textContent = "🔄 Converter a mim mesmo (-1 moeda)";
-          selfBtn.onclick = () => {
+          addButton(box, "🔄 Converter a mim mesmo (-1 moeda)", "btn-sm btn-cyan", () => {
             socket.emit("perform_action", { action_type: "convert", target_pid: "self" });
             pendingActionChoice = null;
-          };
-          box.appendChild(selfBtn);
+          });
         }
+        addButton(box, "⬅ Voltar", "btn-xs btn-outline", () => { pendingActionChoice = null; renderActionPanel(); });
+        return;
+      }
 
-        const cancelBtn = document.createElement("button");
-        cancelBtn.className = "btn btn-xs btn-outline full-width";
-        cancelBtn.textContent = "⬅ Voltar";
-        cancelBtn.onclick = () => { pendingActionChoice = null; renderActionPanel(); };
-        box.appendChild(cancelBtn);
+      // Passo 2 (Golpe Cirúrgico): declarar o personagem do alvo
+      if (pendingActionChoice && pendingActionChoice.step === "role") {
+        const lbl = document.createElement("p");
+        lbl.style.cssText = "margin-bottom:6px;font-weight:700;";
+        lbl.textContent = `🎯 Golpe Cirúrgico em ${pendingActionChoice.target_name}`;
+        box.appendChild(lbl);
+        addHint(box, "Acertou o personagem? A carta é eliminada. Errou? Nada acontece e o golpe é gasto.");
+        (state.available_roles || []).forEach((rid) => {
+          const r = roles[rid];
+          if (!r) return;
+          addButton(box, `${r.icon} Apostar em ${r.name}`, "btn-sm btn-primary", () => {
+            socket.emit("perform_action", {
+              action_type: "coup", target_pid: pendingActionChoice.target_pid, guessed_role: rid,
+            });
+            pendingActionChoice = null;
+          });
+        });
+        addButton(box, "💥 Golpe normal (ele escolhe a carta)", "btn-sm btn-outline", () => {
+          socket.emit("perform_action", { action_type: "coup", target_pid: pendingActionChoice.target_pid });
+          pendingActionChoice = null;
+        });
+        addButton(box, "⬅ Voltar", "btn-xs btn-outline", () => { pendingActionChoice = { ...pendingActionChoice, step: "target" }; renderActionPanel(); });
         return;
       }
 
       const mustCoup = state.me.coins >= 10;
       const actions = [];
-
       if (!mustCoup) {
         actions.push({ label: "💵 Renda (+1 moeda)", type: "income", cls: "btn-outline", needsTarget: false });
         actions.push({ label: `🤝 Ajuda Externa (+${state.foreign_aid_amount} moedas)`, type: "foreign_aid", cls: "btn-outline", needsTarget: false });
@@ -401,135 +482,100 @@
         actions.push({ label: `💥 Golpe de Estado (-${state.coup_cost} moedas)`, type: "coup", cls: "btn-primary", needsTarget: true });
       }
       if (!mustCoup) {
-        actions.push({ label: "👑 Duque: Taxar (+3)", type: "tax", cls: "btn-outline", needsTarget: false });
-        if (state.me.coins >= state.assassinate_cost) {
+        if (has("duke")) actions.push({ label: "👑 Duque: Taxar (+3)", type: "tax", cls: "btn-outline", needsTarget: false });
+        if (has("assassin") && state.me.coins >= state.assassinate_cost) {
           actions.push({ label: `🗡️ Assassino: Assassinar (-${state.assassinate_cost})`, type: "assassinate", cls: "btn-outline", needsTarget: true });
         }
-        actions.push({ label: "⚓ Capitão: Extorquir (Rouba 2)", type: "steal", cls: "btn-outline", needsTarget: true });
-
-        const mode = state.config.mode;
-        if (mode === "inquisition" || mode === "total_chaos") {
-          actions.push({ label: "⚖️ Inquisidor: Inspecionar carta", type: "inquire", cls: "btn-outline", needsTarget: true });
-        } else {
-          actions.push({ label: "🎭 Embaixador: Trocar Cartas", type: "exchange", cls: "btn-outline", needsTarget: false });
-        }
-
+        if (has("captain")) actions.push({ label: "⚓ Capitão: Extorquir (Rouba 2)", type: "steal", cls: "btn-outline", needsTarget: true });
+        if (has("inquisitor")) actions.push({ label: "⚖️ Inquisidor: Inspecionar carta", type: "inquire", cls: "btn-outline", needsTarget: true });
+        if (has("ambassador")) actions.push({ label: "🎭 Embaixador: Trocar Cartas", type: "exchange", cls: "btn-outline", needsTarget: false });
         if (state.uses_factions) {
           actions.push({ label: "🔄 Converter Facção", type: "convert", cls: "btn-cyan", needsTarget: true });
           if (state.treasury_reserve > 0) {
-            actions.push({ label: `🏦 Desviar Tesouro (${state.treasury_reserve}💰)`, type: "embezzle", cls: "btn-gold", needsTarget: false });
+            actions.push({ label: `🏦 Desviar Tesouro (${state.treasury_reserve}💰) — alega NÃO ter Duque`, type: "embezzle", cls: "btn-gold", needsTarget: false });
           }
         }
-
-        if (mode === "promo_chaos") {
-          actions.push({ label: "📋 Burocrata: Cooperação (+3 / +1)", type: "cooperate", cls: "btn-outline", needsTarget: true });
-          actions.push({ label: "📈 Especulador: Apostar Saldo", type: "gamble", cls: "btn-outline", needsTarget: false });
-          actions.push({ label: "🃏 Bobo: Desordem (Troca)", type: "disorder", cls: "btn-outline", needsTarget: true });
-          actions.push({ label: "🚩 Socialista: Partilhar (1 de todos)", type: "share", cls: "btn-outline", needsTarget: false });
-        }
+        if (has("bureaucrat")) actions.push({ label: "📋 Burocrata: Cooperação (+3 / +1)", type: "cooperate", cls: "btn-outline", needsTarget: true });
+        if (has("speculator")) actions.push({ label: "📈 Especulador: Dobrar saldo (até +5)", type: "gamble", cls: "btn-outline", needsTarget: false });
+        if (has("jester")) actions.push({ label: "🃏 Bobo: Desordem (Troca)", type: "disorder", cls: "btn-outline", needsTarget: true });
+        if (has("socialist")) actions.push({ label: "🚩 Socialista: Partilhar (1 de todos)", type: "share", cls: "btn-outline", needsTarget: false });
       }
 
       actions.forEach((a) => {
-        const btn = document.createElement("button");
-        btn.className = `btn btn-sm ${a.cls} full-width`;
-        btn.style.marginBottom = "8px";
-        btn.textContent = a.label;
-        btn.onclick = () => {
+        addButton(box, a.label, `btn-sm ${a.cls}`, () => {
           if (a.needsTarget) {
-            let guessed = null;
-            if (a.type === "coup" && state.uses_targeted_coup) {
-              const roleChoices = (state.available_roles || []).join(", ");
-              guessed = prompt(`Golpe Cirúrgico! Digite o ID de um personagem (${roleChoices}) ou deixe vazio:`) || null;
-            }
-            pendingActionChoice = { action_type: a.type, guessed_role: guessed };
+            pendingActionChoice = { action_type: a.type, step: "target" };
             renderActionPanel();
           } else {
             socket.emit("perform_action", { action_type: a.type });
           }
-        };
-        box.appendChild(btn);
+        });
       });
       return;
     }
 
     if (state.phase === "challenge_action" && state.pending) {
       title.textContent = "CONTESTAR AÇÃO?";
-      status.textContent = `⚡ ${state.pending.actor_name} fez uma declaração! Contestar ou passar?`;
-      if (state.me.alive && state.pending.actor_id !== state.me.id) {
-        const chBtn = document.createElement("button");
-        chBtn.className = "btn btn-primary full-width";
-        chBtn.style.marginBottom = "8px";
-        chBtn.textContent = "⚔️ CONTESTAR BLEFE!";
-        chBtn.onclick = () => socket.emit("challenge_claim");
-        box.appendChild(chBtn);
+      status.textContent = `⚡ ${describePending()}`;
+      const p = state.pending;
+      const info = document.createElement("p");
+      info.style.cssText = "margin-bottom:10px;font-weight:700;";
+      info.textContent = describePending();
+      box.appendChild(info);
 
-        if (state.pending.blockable_by && state.pending.blockable_by.length) {
-          state.pending.blockable_by.forEach((rId) => {
-            const role = metaData?.roles?.[rId];
+      if (state.me.can_react) {
+        const isEmbezzle = p.action === "embezzle";
+        addButton(box, isEmbezzle ? "⚔️ CONTESTAR (ele TEM Duque!)" : "⚔️ CONTESTAR BLEFE!", "btn-primary", () => socket.emit("challenge_claim"));
+        if (state.me.can_block) {
+          (p.blockable_by || []).forEach((rId) => {
+            const role = roles[rId];
             if (!role) return;
-            const bBtn = document.createElement("button");
-            bBtn.className = "btn btn-cyan full-width";
-            bBtn.style.marginBottom = "8px";
-            bBtn.textContent = `🛡️ BLOQUEAR COM ${role.name.toUpperCase()}`;
-            bBtn.onclick = () => socket.emit("declare_block", { block_role: rId });
-            box.appendChild(bBtn);
+            addButton(box, `🛡️ BLOQUEAR COM ${role.name.toUpperCase()}`, "btn-cyan", () => socket.emit("declare_block", { block_role: rId }));
           });
         }
-
-        const passBtn = document.createElement("button");
-        passBtn.className = "btn btn-outline full-width";
-        passBtn.textContent = "Passar";
-        passBtn.onclick = () => socket.emit("pass_window");
-        box.appendChild(passBtn);
+        addButton(box, "Passar", "btn-outline", () => socket.emit("pass_window"));
+      } else if (p.actor_id === state.me.id) {
+        addHint(box, "Aguardando reações dos outros agentes...");
       } else {
-        box.innerHTML = `<p class="hint-text">Aguardando reações dos outros agentes...</p>`;
+        addHint(box, "Você passou. " + waitingText());
       }
       return;
     }
 
     if (state.phase === "block_window" && state.pending) {
+      const p = state.pending;
       title.textContent = "JANELA DE BLOQUEIO";
-      status.textContent = `🛡️ ${state.pending.actor_name} pediu Ajuda Externa. Alguém bloqueia?`;
-      if (state.me.alive && state.pending.actor_id !== state.me.id) {
-        (state.pending.blockable_by || []).forEach((rId) => {
-          const role = metaData?.roles?.[rId];
+      status.textContent = `🛡️ ${describePending()}. ${p.block_target_only ? "Só o alvo pode bloquear." : "Alguém bloqueia?"}`;
+      const info = document.createElement("p");
+      info.style.cssText = "margin-bottom:10px;font-weight:700;";
+      info.textContent = describePending();
+      box.appendChild(info);
+
+      if (state.me.can_react) {
+        (p.blockable_by || []).forEach((rId) => {
+          const role = roles[rId];
           if (!role) return;
-          const btn = document.createElement("button");
-          btn.className = "btn btn-cyan full-width";
-          btn.style.marginBottom = "8px";
-          btn.textContent = `🛡️ BLOQUEAR (${role.name})`;
-          btn.onclick = () => socket.emit("declare_block", { block_role: rId });
-          box.appendChild(btn);
+          addButton(box, `🛡️ BLOQUEAR (${role.name})`, "btn-cyan", () => socket.emit("declare_block", { block_role: rId }));
         });
-        const passBtn = document.createElement("button");
-        passBtn.className = "btn btn-outline full-width";
-        passBtn.textContent = "Não Bloquear";
-        passBtn.onclick = () => socket.emit("pass_window");
-        box.appendChild(passBtn);
+        addButton(box, "Não Bloquear", "btn-outline", () => socket.emit("pass_window"));
       } else {
-        box.innerHTML = `<p class="hint-text">Aguardando bloqueios...</p>`;
+        addHint(box, p.block_target_only ? `Aguardando ${p.target_name || "o alvo"} decidir se bloqueia...` : waitingText() || "Aguardando bloqueios...");
       }
       return;
     }
 
     if (state.phase === "challenge_block" && state.pending) {
+      const p = state.pending;
+      const blockRole = roles[p.block_role];
       title.textContent = "CONTESTAR BLOQUEIO?";
-      status.textContent = `🛡️ ${state.pending.blocker_name} declarou bloqueio!`;
-      if (state.me.alive && state.pending.blocker_id !== state.me.id) {
-        const chBtn = document.createElement("button");
-        chBtn.className = "btn btn-primary full-width";
-        chBtn.style.marginBottom = "8px";
-        chBtn.textContent = "⚔️ CONTESTAR BLOQUEIO!";
-        chBtn.onclick = () => socket.emit("challenge_claim");
-        box.appendChild(chBtn);
-
-        const passBtn = document.createElement("button");
-        passBtn.className = "btn btn-outline full-width";
-        passBtn.textContent = "Aceitar Bloqueio";
-        passBtn.onclick = () => socket.emit("pass_window");
-        box.appendChild(passBtn);
+      status.textContent = `🛡️ ${p.blocker_name} declarou bloqueio${blockRole ? ` com ${blockRole.name}` : ""}!`;
+      if (state.me.can_react) {
+        addButton(box, "⚔️ CONTESTAR BLOQUEIO!", "btn-primary", () => socket.emit("challenge_claim"));
+        addButton(box, "Aceitar Bloqueio", "btn-outline", () => socket.emit("pass_window"));
+      } else if (p.blocker_id === state.me.id) {
+        addHint(box, "Aguardando os outros aceitarem ou contestarem seu bloqueio...");
       } else {
-        box.innerHTML = `<p class="hint-text">Aguardando decisão sobre o bloqueio...</p>`;
+        addHint(box, "Você aceitou o bloqueio. " + waitingText());
       }
       return;
     }
@@ -537,24 +583,17 @@
     if (state.phase === "inquisitor_inspect" && state.pending) {
       title.textContent = "INSPEÇÃO DO INQUISIDOR";
       if (state.pending.actor_id === state.me.id) {
-        const role = metaData?.roles?.[state.pending.inspected_role];
+        const role = roles[state.pending.inspected_role];
         status.textContent = `Você inspecionou uma carta de ${state.pending.target_name}.`;
-        box.innerHTML = `<p style="font-weight:700;margin-bottom:10px;">Carta observada: ${escapeHtml(role ? `${role.icon} ${role.name}` : "influência desconhecida")}</p>`;
-        const replaceBtn = document.createElement("button");
-        replaceBtn.className = "btn btn-primary full-width";
-        replaceBtn.style.marginBottom = "8px";
-        replaceBtn.textContent = "🔄 Forçar troca da carta";
-        replaceBtn.disabled = state.deck_count < 1;
-        replaceBtn.onclick = () => socket.emit("inquisitor_choice", { force_exchange: true });
-        box.appendChild(replaceBtn);
-        const keepBtn = document.createElement("button");
-        keepBtn.className = "btn btn-outline full-width";
-        keepBtn.textContent = "Manter a carta";
-        keepBtn.onclick = () => socket.emit("inquisitor_choice", { force_exchange: false });
-        box.appendChild(keepBtn);
+        const info = document.createElement("p");
+        info.style.cssText = "font-weight:700;margin-bottom:10px;";
+        info.textContent = `Carta observada: ${role ? `${role.icon} ${role.name}` : "influência desconhecida"}`;
+        box.appendChild(info);
+        addButton(box, "🔄 Forçar troca da carta", "btn-primary", () => socket.emit("inquisitor_choice", { force_exchange: true }), { disabled: state.deck_count < 1 });
+        addButton(box, "Manter a carta", "btn-outline", () => socket.emit("inquisitor_choice", { force_exchange: false }));
       } else {
         status.textContent = `${state.pending.actor_name} está inspecionando uma carta.`;
-        box.innerHTML = `<p class="hint-text">Aguardando a decisão do Inquisidor...</p>`;
+        addHint(box, "Aguardando a decisão do Inquisidor...");
       }
       return;
     }
@@ -563,9 +602,12 @@
       title.textContent = "PERDA DE INFLUÊNCIA";
       status.textContent = `💀 ${state.pending.victim_name} deve escolher qual carta revelar!`;
       if (state.pending.victim_id === state.me.id) {
-        box.innerHTML = `<p style="font-weight:700;color:var(--neon-pink);">Clique em uma das suas cartas vivas abaixo para revelar!</p>`;
+        const m = document.createElement("p");
+        m.style.cssText = "font-weight:700;color:var(--neon-pink);";
+        m.textContent = "Clique em uma das suas cartas vivas abaixo para revelar!";
+        box.appendChild(m);
       } else {
-        box.innerHTML = `<p class="hint-text">Aguardando ${escapeHtml(state.pending.victim_name)} escolher uma carta...</p>`;
+        addHint(box, `Aguardando ${state.pending.victim_name} escolher uma carta...`);
       }
       return;
     }
@@ -575,38 +617,31 @@
       title.textContent = `TROCAR CARTAS (MANTENHA ${kc})`;
       status.textContent = `🎭 ${state.pending.actor_name} está escolhendo cartas...`;
       if (state.pending.actor_id === state.me.id) {
-        box.innerHTML = `<p style="margin-bottom:8px;font-size:0.85rem;">Escolha ${kc} carta(s) para manter (${selectedKeepRoles.length}/${kc}):</p>`;
+        const lbl = document.createElement("p");
+        lbl.style.cssText = "margin-bottom:8px;font-size:0.85rem;";
+        lbl.textContent = `Escolha ${kc} carta(s) para manter (${selectedKeepRoles.length}/${kc}):`;
+        box.appendChild(lbl);
         (state.pending.exchange_pool || []).forEach((roleId, i) => {
-          const r = metaData?.roles?.[roleId] || { icon: "🃏", name: roleId };
-          const isPicked = selectedKeepRoles.includes(`${roleId}#${i}`);
-          const b = document.createElement("button");
-          b.className = `btn btn-sm ${isPicked ? "btn-cyan" : "btn-outline"} full-width`;
-          b.style.marginBottom = "6px";
-          b.textContent = `${isPicked ? "✅ " : ""}${r.icon} ${r.name}`;
-          b.onclick = () => {
-            const key = `${roleId}#${i}`;
+          const r = roles[roleId] || { icon: "🃏", name: roleId };
+          const key = `${roleId}#${i}`;
+          const isPicked = selectedKeepRoles.includes(key);
+          const b = addButton(box, `${isPicked ? "✅ " : ""}${r.icon} ${r.name}`, `btn-sm ${isPicked ? "btn-cyan" : "btn-outline"}`, () => {
             if (isPicked) selectedKeepRoles = selectedKeepRoles.filter((x) => x !== key);
             else {
               if (selectedKeepRoles.length >= kc) selectedKeepRoles.shift();
               selectedKeepRoles.push(key);
             }
             renderActionPanel();
-          };
-          box.appendChild(b);
+          });
+          b.style.marginBottom = "6px";
         });
-
-        const confirmBtn = document.createElement("button");
-        confirmBtn.className = "btn btn-primary full-width";
-        confirmBtn.disabled = selectedKeepRoles.length !== kc;
-        confirmBtn.textContent = "Confirmar Mão";
-        confirmBtn.onclick = () => {
+        addButton(box, "Confirmar Mão", "btn-primary", () => {
           const roleIds = selectedKeepRoles.map((k) => k.split("#")[0]);
           socket.emit("complete_exchange", { kept_role_ids: roleIds });
           selectedKeepRoles = [];
-        };
-        box.appendChild(confirmBtn);
+        }, { disabled: selectedKeepRoles.length !== kc });
       } else {
-        box.innerHTML = `<p class="hint-text">Aguardando troca de cartas...</p>`;
+        addHint(box, "Aguardando troca de cartas...");
       }
     }
   }
